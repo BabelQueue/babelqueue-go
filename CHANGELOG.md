@@ -9,6 +9,44 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.22.0, redis 1.6.0] - 2026-12-05
+
+### Fixed
+
+- **`App` and `redis`: a body with no `meta`, or whose `meta.schema_version` is missing, `null` or unsupported, is poison
+  (error-handling.md section 7, message-envelope.md section 8 rule 2).** The runtime used to hand such a body to the
+  handler registered for its URN (`schema_version: 2` included): it now checks the decoded version before the URN is
+  looked up and takes the poison route, so no handler runs and a retry cannot change the verdict. The Redis transport
+  classifies it the same way in both layouts (`isPoisonHead` for the Laravel zset layout, `legacyMessage` for the default
+  `:processing` layout): it is flagged `Poison` and dead-lettered raw (ADR-0035 record, `reason: "poison"`) on the first
+  delivery in every configuration, dead-lettering off included. A routing override (`RouteURN`) does not exempt a body
+  from the check. No wire or envelope change (`schema_version` stays 1); the code now follows the contract.
+  The DLQ record's `dead_letter.error` reads `unsupported meta.schema_version: <n>` (`missing or null` when the body
+  carries no version).
+
+**Upgrade note (a MINOR, like the identity-less poison change of redis 1.4.0).** A producer that emits bodies without a
+supported `meta.schema_version` (non-conformant, but delivered before) is no longer handled. What happens to such a body
+now depends on the transport and the configuration:
+
+- **Redis:** dead-lettered raw to `<queue>.dlq` on the first delivery in every configuration (also with dead-lettering off
+  or `on_unknown_urn: delete`).
+- **Amazon SQS and Azure Service Bus** with dead-lettering off: left to the broker's native mechanism on the first delivery
+  (`RedrivePolicy`; the native `$DeadLetterQueue` with the description `the body has no supported meta.schema_version`).
+- **AMQP, Kafka, Pulsar, Artemis** with dead-lettering off: retried up to `WithMaxAttempts`, then **acknowledged and
+  dropped** (the bounded poison path); with dead-lettering on it goes to the DLQ without a retry.
+- `on_unknown_urn: delete` on any non-Redis transport: acknowledged and dropped.
+
+### Changed
+
+- Vendored conformance suite bumped to 1.12.0 (the `redis_layout` reserve cases `schema-version-2-is-poison`,
+  `schema-version-missing-is-poison`, `schema-version-null-is-poison` and `meta-missing-is-poison`; the Redis
+  processing-sweep fixture now carries a valid `meta`). The conformance runner derives a reserve step's `poison`
+  outcome from the delivery's own `Poison` flag. `BQ_CONFORMANCE_VERSION` is `1.12.0` in `ci.yml` and `release.yml`
+  (`fetch.sh` is unchanged, so `BQ_FETCH_SH_SHA256` stays).
+- The Redis conformance runner asserts the `redis_layout.dlq_key` (zset) and `legacy_dlq_key` (legacy) blocks (ADR-0043): the default
+  DLQ is `queues:<queue>.dlq` plus one `:notify` token in the zset layout and the bare `<queue>.dlq` without a notify list in the
+  legacy one, asserted with literal keys. No transport change was needed.
+
 ## [1.21.0] - 2026-11-11
 
 ### Added

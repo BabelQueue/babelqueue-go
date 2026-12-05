@@ -81,6 +81,9 @@ func TestLegacyUndecodableBodyIsDeadLetteredRawThroughApp(t *testing.T) {
 	bodies := []string{`not-json`, `{"job":`, `[1,2]`, `{"job":"urn:x","attempts":0,"meta":"x"}`, "\xff\xfe not-json",
 		// Identity-less bodies (ADR-0036 decision 4, K-E): neither a valid job nor a valid urn.
 		`{"attempts":0,"data":{}}`, `{"job":5,"attempts":0}`, `{"job":" ","urn":"","attempts":0}`, `{"urn":7,"attempts":0}`,
+		// A versionless or unsupported body (error-handling.md §7): decodable, but never handled.
+		`{"job":"urn:x","attempts":0}`, `{"job":"urn:x","attempts":0,"meta":{"schema_version":2}}`,
+		`{"job":"urn:x","attempts":0,"meta":{"schema_version":null}}`, `{"job":"urn:x","attempts":0,"meta":{"id":"i"}}`,
 		// A decodable envelope whose data carries a raw 0xFF byte: the codec accepts it (U+FFFD), but
 		// invalid UTF-8 is poison (binding §1.1), so it must never reach the "urn:x" handler.
 		"{\"job\":\"urn:x\",\"attempts\":0,\"data\":{\"n\":\"\xff\"},\"meta\":{\"id\":\"1\",\"queue\":\"q\"}}"}
@@ -129,12 +132,17 @@ func TestLegacyMessageFlagsCodecRejectedAndIdentityLessBodiesAsPoison(t *testing
 	tok := "0123456789abcdef0123456789abcdef"
 	for body, want := range map[string]bool{
 		`not-json`: true,
-		`{"job":"urn:x","attempts":0,"meta":"x"}`: true,
-		`{"job":"urn:x","attempts":0}`:            false,
-		`{"urn":"urn:x","attempts":0}`:            false, // the inbound alias is an identity
-		`{"attempts":0,"data":{}}`:                true,  // identity-less
-		`{"job":"","urn":" ","attempts":0}`:       true,  // identity-less
-		`null`:                                    true,
+		`{"job":"urn:x","attempts":0,"meta":"x"}`:                  true,
+		`{"job":"urn:x","attempts":0,"meta":{"schema_version":1}}`: false,
+		`{"urn":"urn:x","attempts":0,"meta":{"schema_version":1}}`: false, // the inbound alias is an identity
+		// error-handling.md §7: a body without a supported meta.schema_version is poison.
+		`{"job":"urn:x","attempts":0}`:                                 true, // no meta
+		`{"job":"urn:x","attempts":0,"meta":{"schema_version":2}}`:     true,
+		`{"job":"urn:x","attempts":0,"meta":{"schema_version":null}}`:  true,
+		`{"job":"urn:x","attempts":0,"meta":{"id":"i"}}`:               true, // schema_version absent
+		`{"attempts":0,"data":{}}`:                                     true, // identity-less
+		`{"job":"","urn":" ","attempts":0}`:                            true, // identity-less
+		`null`:                                                         true,
 		"{\"job\":\"urn:x\",\"attempts\":0,\"data\":{\"n\":\"\xff\"}}": true, // decodable, invalid UTF-8
 	} {
 		if got := tr.legacyMessage("q", body, tok).Poison; got != want {
@@ -203,7 +211,10 @@ func TestZsetIdentityLessBodyIsDeadLetteredAsPoisonThroughApp(t *testing.T) {
 		"dead-letter on":                  {babelqueue.WithDeadLetter(true)},
 		"max attempts 1":                  {babelqueue.WithMaxAttempts(1)},
 	}
-	bodies := []string{`{"attempts":0,"data":{}}`, `{"job":5,"attempts":0}`, `{"job":" ","urn":"","attempts":0}`, `{"urn":7,"attempts":0}`}
+	bodies := []string{`{"attempts":0,"data":{}}`, `{"job":5,"attempts":0}`, `{"job":" ","urn":"","attempts":0}`, `{"urn":7,"attempts":0}`,
+		// error-handling.md §7: a versionless or unsupported body is poison too.
+		`{"job":"urn:x","attempts":0}`, `{"job":"urn:x","attempts":0,"meta":{"schema_version":2}}`,
+		`{"job":"urn:x","attempts":0,"meta":{"schema_version":null}}`, `{"job":"urn:x","attempts":0,"meta":{"id":"i"}}`}
 	for name, opts := range configs {
 		for _, body := range bodies {
 			t.Run(name+"/"+body, func(t *testing.T) {
@@ -238,7 +249,7 @@ func TestZsetIdentityLessBodyIsDeadLetteredAsPoisonThroughApp(t *testing.T) {
 // A valid envelope whose URN has no handler is still an unknown URN, not poison: the strategies of
 // error-handling.md section 3 keep applying to it (ADR-0036 decision 4).
 func TestZsetValidEnvelopeWithUnknownURNIsNotPoison(t *testing.T) {
-	z := &zsetAppTransport{queue: []string{`{"job":"urn:unmapped","attempts":0,"data":{}}`}}
+	z := &zsetAppTransport{queue: []string{`{"job":"urn:unmapped","attempts":0,"data":{},"meta":{"schema_version":1}}`}}
 	app := babelqueue.NewApp(z, babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDelete))
 	if _, err := app.Drain(context.Background(), "q", 5); err != nil {
 		t.Fatal(err)

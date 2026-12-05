@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -400,6 +401,10 @@ func (a *App) Drain(ctx context.Context, queue string, max int) (int, error) {
 	return processed, nil
 }
 
+// errUnsupportedSchemaVersion is the poison cause of a body whose meta.schema_version is missing,
+// null or not [SchemaVersion] (message-envelope.md §8 rule 2, error-handling.md §7).
+var errUnsupportedSchemaVersion = errors.New("babelqueue: unsupported meta.schema_version")
+
 func (a *App) dispatch(ctx context.Context, msg *ReceivedMessage) {
 	ctx = withHeaders(ctx, msg.Headers)
 	if msg.Headers[HeaderReplayBypass] != "" {
@@ -449,6 +454,20 @@ func (a *App) dispatch(ctx context.Context, msg *ReceivedMessage) {
 		for _, w := range env.Warnings() {
 			slog.WarnContext(ctx, "babelqueue: decode warning", "warning", w, "queue", msg.Queue, "route", msg.RouteURN)
 		}
+	}
+	// message-envelope.md §8 rule 2 / error-handling.md §7: a body whose meta.schema_version this
+	// SDK does not support (a missing or null version reads as 0, so it is unsupported too) is
+	// poison. No handler can ever run for it and a retry cannot change the verdict, so it takes
+	// the poison route before the URN is even looked at. A routing override (RouteURN) does not
+	// exempt it: the override names the handler, not the schema.
+	if decodeErr == nil && env.Meta.SchemaVersion != SchemaVersion {
+		// A missing meta, a missing field and a null all read as 0; say so instead of printing a
+		// version the body never carried.
+		got := "missing or null"
+		if env.Meta.SchemaVersion != 0 {
+			got = strconv.Itoa(env.Meta.SchemaVersion)
+		}
+		decodeErr = fmt.Errorf("%w: %s", errUnsupportedSchemaVersion, got)
 	}
 	if decodeErr != nil || isBlankASCII(urn) {
 		a.routePoison(ctx, msg, env, decodeErr)
@@ -759,7 +778,7 @@ func (a *App) routePoison(ctx context.Context, msg *ReceivedMessage, env Envelop
 	// re-publish, body untouched (ADR-0037 decision 2, "Go and Python"). Every other transport
 	// keeps the bounded path below.
 	if a.onUnknownURN != StrategyDelete && !a.deadLetter && a.onUnknownURN != StrategyDeadLetter &&
-		a.settleNative(ctx, msg, "poison", "the body does not decode into a valid envelope") {
+		a.settleNative(ctx, msg, "poison", poisonDescription(decodeErr)) {
 		return
 	}
 	if a.onUnknownURN != StrategyRelease {
@@ -771,6 +790,16 @@ func (a *App) routePoison(ctx context.Context, msg *ReceivedMessage, env Envelop
 		cause = fmt.Errorf("%w: undecodable body: %v", ErrUnknownURN, decodeErr)
 	}
 	a.retryOrDeadLetter(ctx, msg, env, cause)
+}
+
+// poisonDescription is the human-readable cause a native settle carries (Azure Service Bus shows
+// it to the operator as the dead-letter description): a body that decodes but names no supported
+// meta.schema_version is not "undecodable".
+func poisonDescription(decodeErr error) string {
+	if errors.Is(decodeErr, errUnsupportedSchemaVersion) {
+		return "the body has no supported meta.schema_version"
+	}
+	return "the body does not decode into a valid envelope"
 }
 
 // settleRawPoison dead-letters an undecodable body without retrying it. The DLQ record follows
