@@ -9,6 +9,55 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-05
+
+### Changed
+
+- **`App`: a message the runtime gives up on while dead-lettering is off is a logged terminal drop, and the
+  `dead_letter` strategy never writes while it is off (ADR-0044, X-29).** Retries exhausted, an unknown URN under
+  `StrategyFail` that used up its attempts, an unknown URN under `StrategyDeadLetter`, and a version-gated or poison
+  delivery that no native mechanism owns are acknowledged as before, but now with exactly one `log/slog` **warning**
+  carrying `reason` (`exhausted` | `unknown_urn` | `dead_letter_disabled`), `meta_id`, `trace_id`, `queue` and, when known,
+  `attempts` (empty `meta_id` / `trace_id` for a body that is not an envelope; `attempts` omitted when there is no
+  counter, e.g. an undecodable body with no broker delivery count). A poison body on the bounded retry path is reported
+  as `exhausted`. `StrategyDelete` stays the operator's silent explicit drop. The `DeadLetterObserver` is not notified for
+  a drop.
+- **A broker-owned transport keeps an exhausted message (ADR-0044 decision 5; broker-bindings 3.5 and 4.5).** With
+  dead-lettering off, on a transport with the `NativeSettler` capability (`sqs`, `azureservicebus`) a message whose retries
+  are exhausted, or whose unknown URN under `StrategyFail` used up its attempts, is no longer acknowledged (SQS
+  `DeleteMessage`) and is not a terminal drop: SQS is left alone (visibility expiry, then `RedrivePolicy`), Service Bus is
+  abandoned (`Rewinder`; never the explicit `DeadLetter` of `SettleNative`), so `MaxDeliveryCount` takes over. One
+  `left to the broker's native mechanism` warning per delivery carries `reason` `exhausted` or `unknown_urn`. This corrects
+  the behaviour of earlier releases, which deleted the message on SQS after the last attempt; operators who relied on that
+  need a `RedrivePolicy` (or `WithDeadLetter(true)`). Every other transport still ends in a logged terminal drop.
+  `StrategyDeadLetter` with dead-lettering off stays an acknowledged, logged drop on SQS too (broker-bindings 3.5).
+
+- Vendored conformance suite bumped to 1.13.0 (`identity_verdict` lone-surrogate rows, `pulsar_exhaustion` and
+  `version_gate_*` drop rows, `redis_layout.dlq_disabled` / `legacy_dlq_disabled`). The Redis conformance runner executes
+  the new `terminal` step: it runs the real `App` over the real transport with dead-lettering off and asserts exactly one
+  warning with the expected `reason`, `meta.id`, `trace_id` and queue. `BQ_CONFORMANCE_VERSION` is `1.13.0` in `ci.yml`
+  and `release.yml`; until the conformance release `v1.13.0` is published the `fetch.sh --check` step cannot pass.
+
+**Upgrade note (a MINOR).** `WithUnknownURNStrategy(StrategyDeadLetter)` used to write the DLQ record even when
+`WithDeadLetter` was off (the option was "the DLQ target stays writable"); it now **drops and logs**
+(`reason=dead_letter_disabled`): set `WithDeadLetter(true)` to keep the record. The same holds for a poison body and for a
+version-gated delivery under that strategy (the raw version-gate forward needs `WithDeadLetter(true)` too); on a transport with
+the `NativeSettler` capability (SQS, Azure Service Bus) they are now left to the native mechanism like under `fail`.
+Operators will see one warning per dropped message with the DLQ off.
+
+The transport modules (`redis`, `amqp`, `sqs`, `azureservicebus`, `pulsar`, `kafka`, `artemis`) delegate every settle
+decision to `App` and need no code change; they pick the behaviour up once their `go.mod` requires core 1.23.0 or later.
+
+### Fixed
+
+- **`Decode`: a lone surrogate escape makes the body poison (ADR-0045, X-30).** A `\uD800`-`\uDFFF` escape that is not part
+  of a valid pair (a lone high or low, a high followed by anything but an escaped low, a reversed pair), in **any** JSON
+  string (a member name included), now fails decode with an error instead of being turned into U+FFFD by `encoding/json`
+  (the re-emitted body used to differ from the received one). The raw text is scanned before `encoding/json` sees it;
+  `\\ud800` (an escaped backslash), the boundary code units `\ud7ff` / `\ue000` and valid pairs (either hex case) stay valid.
+  The body takes the poison route (the ADR-0035 wrapper when dead-lettered). A body with no backslash costs one `memchr`.
+  Behaviour change for a body no conformant producer emits; no wire or envelope change (`schema_version` stays 1).
+
 ## [1.22.0, redis 1.6.0] - 2026-12-05
 
 ### Fixed

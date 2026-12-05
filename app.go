@@ -69,7 +69,13 @@ func WithUnknownURNStrategy(strategy string) AppOption {
 	return func(a *App) { a.onUnknownURN = strategy }
 }
 
-// WithDeadLetter enables routing exhausted/failed messages to a dead-letter queue.
+// WithDeadLetter enables routing exhausted/failed messages to a dead-letter queue. With it off
+// (the default) a message the App gives up on (retries exhausted, an unknown URN under
+// [StrategyFail] or [StrategyDeadLetter], a version-gated or poison body no native mechanism owns)
+// is acknowledged and dropped with exactly one warning log (fields reason, meta_id, trace_id,
+// queue and attempts; ADR-0044); [StrategyDeadLetter] never writes a record while it is off. On a
+// transport with the [NativeSettler] capability (SQS, Azure Service Bus) an exhausted message is
+// instead left to the broker (RedrivePolicy, MaxDeliveryCount), never deleted.
 func WithDeadLetter(enabled bool) AppOption { return func(a *App) { a.deadLetter = enabled } }
 
 // WithDeadLetterQueue overrides the dead-letter queue name (default: the source
@@ -203,7 +209,7 @@ func WithReleaseErrorHandler(fn func(ctx context.Context, msg *ReceivedMessage, 
 // WithDeadLetterErrorHandler registers fn to observe a failed dead-letter write (the publish to
 // the DLQ, or the record's encoding, failed). It fires on three paths: a version-gated delivery,
 // an undecodable (poison) body, and a message whose retries are exhausted (or that hit
-// [StrategyDeadLetter] for an unknown URN). Such a message is never acknowledged: the App logs the
+// [StrategyDeadLetter] for an unknown URN, with dead-lettering on). Such a message is never acknowledged: the App logs the
 // failure, reports it here and hands the message back to the broker (see [Rewinder]). The gate and
 // poison paths never run a handler; an exhausted message is delivered again, so its handler runs
 // again until the DLQ write succeeds. Without a handler the error is only logged.
@@ -523,9 +529,11 @@ func TruncateDeclaredVersion(v string) string {
 // settleVersionGated settles a version-gated delivery (RouteURN under
 // [unsupportedSchemaRoutePrefix]) without retrying it and without ever running a handler. It is
 // acknowledged (dropped) under [StrategyDelete], dead-lettered when dead-lettering is on
-// (WithDeadLetter, or [StrategyDeadLetter]), and otherwise left to the broker's native mechanism
-// when the transport has the [NativeSettler] capability (SQS, Azure Service Bus: ADR-0037 decision
-// 1 rule 3) or acknowledged (dropped) when it has not. The DLQ record
+// (WithDeadLetter), and otherwise left to the broker's native mechanism when the transport has the
+// [NativeSettler] capability (SQS, Azure Service Bus: ADR-0037 decision 1 rule 3) or acknowledged
+// and dropped with a warning when it has not (a terminal drop, reason "dead_letter_disabled":
+// ADR-0044). [StrategyDeadLetter] does not turn dead-lettering on: with it off nothing is written
+// (ADR-0044 decision 4). The DLQ record
 // is the raw body, byte-identical to the incoming one (never decoded, no dead_letter block). This
 // holds for [StrategyFail] and [StrategyRelease] too, and for every transport that gates on a
 // version property.
@@ -541,15 +549,16 @@ func (a *App) settleVersionGated(ctx context.Context, msg *ReceivedMessage) {
 		a.ack(ctx, msg)
 		return
 	}
-	if !a.deadLetter && a.onUnknownURN != StrategyDeadLetter {
-		// Rule 3 (broker-bindings §5.7): no DLQ to write. A transport with a native mechanism
-		// (SQS, Azure Service Bus) leaves the message to it instead of dropping it; any other
-		// transport acknowledges it and logs.
+	if !a.deadLetter {
+		// Rule 3 (broker-bindings §5.7): no DLQ to write, the [StrategyDeadLetter] strategy included
+		// (ADR-0044 decision 4: nothing is written while dead-lettering is off). A transport with a
+		// native mechanism (SQS, Azure Service Bus) leaves the message to it instead of dropping it; any
+		// other transport acknowledges it: a terminal drop, with its warning.
 		if a.settleNative(ctx, msg, "unsupported schema version",
 			"the message declares a schema version this consumer does not support") {
 			return
 		}
-		a.ack(ctx, msg)
+		a.terminalDrop(ctx, msg, Envelope{}, dropDeadLetterDisabled, -1)
 		return
 	}
 	// §3.7/§4.7/§5.7/§6.7/§7.7: reject WITHOUT decoding. The DLQ record is the raw body exactly as
@@ -761,35 +770,39 @@ func (a *App) reportDeadLetterError(ctx context.Context, msg *ReceivedMessage, e
 // to WithMaxAttempts, floored by the broker's delivery count, then dead-letter or drop).
 //
 // An undecodable body (decodeErr != nil) is the exception to every retrying path: when
-// dead-lettering is on (WithDeadLetter, or [StrategyDeadLetter]) it is never retried — a retry
-// could only re-publish an empty envelope and lose the body — and it is written to the DLQ
-// wrapped with its original body preserved (see settleRawPoison). [StrategyDelete] still drops
-// it. With dead-lettering off the strategy paths below apply, except on a transport with the
+// dead-lettering is on (WithDeadLetter) it is never retried — a retry could only re-publish an
+// empty envelope and lose the body — and it is written to the DLQ wrapped with its original body
+// preserved (see settleRawPoison). [StrategyDelete] still drops it. With dead-lettering off the
+// strategy paths below apply ([StrategyDeadLetter] is dropped with a warning at once, the others
+// retry up to WithMaxAttempts and then drop with a warning), except on a transport with the
 // [NativeSettler] capability (SQS, Azure Service Bus), where the body is settled natively on the
 // first delivery instead (see below).
 func (a *App) routePoison(ctx context.Context, msg *ReceivedMessage, env Envelope, decodeErr error) {
-	if decodeErr != nil && a.onUnknownURN != StrategyDelete && (a.deadLetter || a.onUnknownURN == StrategyDeadLetter) {
+	if decodeErr != nil && a.onUnknownURN != StrategyDelete && a.deadLetter {
 		a.settleRawPoison(ctx, msg, decodeErr)
 		return
 	}
-	// Dead-lettering off (and not the writable dead_letter strategy), strategy not delete: on a
-	// transport with a native mechanism (SQS, Azure Service Bus: the [NativeSettler] capability) the
-	// poison body is settled natively on the first delivery - no bounded retry, no empty-envelope
-	// re-publish, body untouched (ADR-0037 decision 2, "Go and Python"). Every other transport
-	// keeps the bounded path below.
-	if a.onUnknownURN != StrategyDelete && !a.deadLetter && a.onUnknownURN != StrategyDeadLetter &&
+	// Dead-lettering off, strategy not delete ([StrategyDeadLetter] included: ADR-0044 decision 4):
+	// on a transport with a native mechanism (SQS, Azure Service Bus: the [NativeSettler] capability)
+	// the poison body is settled natively on the first delivery - no bounded retry, no
+	// empty-envelope re-publish, body untouched (ADR-0037 decision 2, "Go and Python"). Every other
+	// transport keeps the bounded path below, which ends in a logged terminal drop.
+	if a.onUnknownURN != StrategyDelete && !a.deadLetter &&
 		a.settleNative(ctx, msg, "poison", poisonDescription(decodeErr)) {
 		return
 	}
 	if a.onUnknownURN != StrategyRelease {
-		a.routeUnknown(ctx, "", msg, env)
+		a.routeUnknownCause(ctx, msg, env, poisonCause{
+			err:             fmt.Errorf("%w: %q", ErrUnknownURN, ""),
+			attemptsUnknown: decodeErr != nil && msg.DeliveryCount <= 0,
+		})
 		return
 	}
 	cause := fmt.Errorf("%w: %q", ErrUnknownURN, "")
 	if decodeErr != nil {
 		cause = fmt.Errorf("%w: undecodable body: %v", ErrUnknownURN, decodeErr)
 	}
-	a.retryOrDeadLetter(ctx, msg, env, cause)
+	a.retryOrDeadLetter(ctx, msg, env, poisonCause{err: cause})
 }
 
 // poisonDescription is the human-readable cause a native settle carries (Azure Service Bus shows
@@ -842,6 +855,12 @@ func poisonDeadLetterBody(msg *ReceivedMessage, decodeErr error) ([]byte, error)
 }
 
 func (a *App) routeUnknown(ctx context.Context, urn string, msg *ReceivedMessage, env Envelope) {
+	a.routeUnknownCause(ctx, msg, env, fmt.Errorf("%w: %q", ErrUnknownURN, urn))
+}
+
+// routeUnknownCause applies the unknown-URN strategy. cause is what the retry path reports
+// (ErrUnknownURN, wrapped in a [poisonCause] for a poison body).
+func (a *App) routeUnknownCause(ctx context.Context, msg *ReceivedMessage, env Envelope, cause error) {
 	switch a.onUnknownURN {
 	case StrategyDelete:
 		a.ack(ctx, msg)
@@ -855,9 +874,19 @@ func (a *App) routeUnknown(ctx context.Context, urn string, msg *ReceivedMessage
 		}
 		a.ack(ctx, msg)
 	case StrategyDeadLetter:
+		if !a.deadLetter {
+			// ADR-0044 decision 4: with dead-lettering off the strategy never writes a record.
+			attempts := env.Attempts
+			var pc poisonCause
+			if errors.As(cause, &pc) && pc.attemptsUnknown {
+				attempts = -1 // an undecodable body with no broker count has no counter to report
+			}
+			a.terminalDrop(ctx, msg, env, dropDeadLetterDisabled, attempts)
+			return
+		}
 		a.deadLetterMessage(ctx, msg, env, "unknown_urn", nil)
 	default: // StrategyFail — surfaced through the retry/dead-letter path.
-		a.retryOrDeadLetter(ctx, msg, env, fmt.Errorf("%w: %q", ErrUnknownURN, urn))
+		a.retryOrDeadLetter(ctx, msg, env, cause)
 	}
 }
 
@@ -891,8 +920,94 @@ func (a *App) retryOrDeadLetter(ctx context.Context, msg *ReceivedMessage, env E
 		return
 	}
 
-	// Retries exhausted and no dead-letter configured — drop it (ack so it leaves
-	// the queue).
+	// Retries exhausted and no dead-letter configured.
+	reason := dropExhausted
+	var pc poisonCause
+	if !errors.As(cause, &pc) && errors.Is(cause, ErrUnknownURN) {
+		reason = dropUnknownURN
+	}
+	// A transport whose broker owns the fate of a message that keeps failing (SQS: RedrivePolicy;
+	// Azure Service Bus: MaxDeliveryCount) is not asked to delete it: that is not a terminal drop
+	// (ADR-0044 decision 5; broker-bindings 3.5 and 4.5).
+	if a.leaveToBroker(ctx, msg, reason) {
+		return
+	}
+	// Anything else: a terminal drop (ack so it leaves the queue), never a silent one (ADR-0044).
+	a.terminalDrop(ctx, msg, env, reason, env.Attempts)
+}
+
+// leaveToBroker hands a message whose retries are exhausted (or whose unknown URN under
+// [StrategyFail] used up its attempts) back to a broker that owns the next step, with
+// dead-lettering off. The transport says so by implementing [NativeSettler] (SQS, Azure Service
+// Bus), the capability the App already reads as "the broker has its own mechanism for a message
+// it cannot handle". The message is never acknowledged and never explicitly dead-lettered by the
+// SDK: a transport that can also [Rewinder] it (Service Bus: Abandon) is rewound so the broker's
+// delivery count advances until MaxDeliveryCount moves it to its dead-letter sub-queue; one
+// without (SQS) is simply left, so visibility expiry redelivers it and RedrivePolicy takes over.
+// Calling SettleNative here would be wrong for Service Bus (an explicit DeadLetter), so it is
+// only the fallback for a native transport that cannot rewind. It reports false when the
+// transport has no native mechanism: the caller then drops the message with its warning.
+func (a *App) leaveToBroker(ctx context.Context, msg *ReceivedMessage, reason string) bool {
+	ns, ok := a.transport.(NativeSettler)
+	if !ok {
+		return false
+	}
+	a.logNativeSettle(ctx, msg, reason)
+	if rw, canRewind := a.transport.(Rewinder); canRewind {
+		if err := rw.Rewind(ctx, msg); err != nil {
+			a.logNativeSettleFailure(ctx, msg, reason, err)
+		}
+		// Abandon redelivers at once; pause like every other rewind so the broker's delivery count
+		// does not advance in a hot loop.
+		if a.rewindPause > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(a.rewindPause):
+			}
+		}
+		return true
+	}
+	if err := ns.SettleNative(ctx, msg, reason, "retries exhausted: left to the broker's own redelivery limit"); err != nil {
+		a.logNativeSettleFailure(ctx, msg, reason, err)
+	}
+	return true
+}
+
+// The reasons of a terminal drop (ADR-0044 decision 2, error-handling.md section 6.1).
+const (
+	// dropExhausted: a handler failure, or a poison body on a bounded retry path, reached the
+	// attempt cap with no DLQ.
+	dropExhausted = "exhausted"
+	// dropUnknownURN: an unknown URN under StrategyFail reached the attempt cap with no DLQ.
+	dropUnknownURN = "unknown_urn"
+	// dropDeadLetterDisabled: the SDK was to dead-letter but dead-lettering is off.
+	dropDeadLetterDisabled = "dead_letter_disabled"
+)
+
+// poisonCause marks the cause of a poison body that takes the bounded retry path: the text is the
+// wrapped error's (it can reach a DLQ record's dead_letter.error), the type only tells the drop log
+// that the reason is "exhausted" rather than "unknown_urn".
+type poisonCause struct {
+	err error
+	// attemptsUnknown: the body did not decode and the broker gave no delivery count, so there is no
+	// counter to put in the drop log (ADR-0044 decision 2: attempts is omitted when unknown).
+	attemptsUnknown bool
+}
+
+func (p poisonCause) Error() string { return p.err.Error() }
+func (p poisonCause) Unwrap() error { return p.err }
+
+// terminalDrop finishes a message the SDK itself gives up on while dead-lettering is off or has no
+// target: it is acknowledged and exactly one warning is written (ADR-0044 decisions 1 and 2). env
+// is the decoded envelope (zero for a body that is not one: meta_id and trace_id are then empty);
+// attempts is the counted value, or negative when unknown (the field is then omitted). No
+// dead-letter observer is notified: nothing was dead-lettered.
+func (a *App) terminalDrop(ctx context.Context, msg *ReceivedMessage, env Envelope, reason string, attempts int) {
+	args := []any{"reason", reason, "meta_id", env.Meta.ID, "trace_id", env.TraceID, "queue", msg.Queue}
+	if attempts >= 0 {
+		args = append(args, "attempts", attempts)
+	}
+	slog.WarnContext(ctx, "babelqueue: terminal drop: the message was acknowledged and dropped, dead-lettering is off", args...)
 	a.ack(ctx, msg)
 }
 

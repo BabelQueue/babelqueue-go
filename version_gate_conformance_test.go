@@ -27,9 +27,8 @@ type versionGateCase struct {
 	DLQWrite     string `json:"dlq_write"`
 	BQAttempts   string `json:"bq_attempts"`
 	Expect       struct {
-		Outcome         string `json:"outcome"`
-		Record          string `json:"record"`
-		OutcomeNoWriter string `json:"outcome_no_writer"`
+		Outcome string `json:"outcome"`
+		Record  string `json:"record"`
 	} `json:"expect"`
 }
 

@@ -862,10 +862,11 @@ func (n *nativeSettleTransport) SettleNative(_ context.Context, _ *babelqueue.Re
 	return n.nativeErr
 }
 
-// ADR-0037 decision 1 rule 3: with dead-lettering off (and not the dead_letter strategy) a
-// version-gated delivery on a transport with the NativeSettler capability is neither acknowledged
-// nor re-published nor retried: it is left to the broker's native mechanism. delete still acks;
-// dead-lettering on and the dead_letter strategy still write the raw record then ack.
+// ADR-0037 decision 1 rule 3 and ADR-0044 decision 4: with dead-lettering off (the dead_letter
+// strategy included: it never writes while the DLQ is off) a version-gated delivery on a
+// transport with the NativeSettler capability is neither acknowledged nor re-published nor
+// retried: it is left to the broker's native mechanism. delete still acks; dead-lettering on
+// writes the raw record then acks.
 func TestAppVersionGatedDLQOffIsLeftToTheNativeMechanism(t *testing.T) {
 	const gateRoute = "babelqueue:unsupported-schema-version:2"
 	const raw = `{"job":"urn:babel:orders:created","data":{},"meta":{"schema_version":2}}`
@@ -881,7 +882,8 @@ func TestAppVersionGatedDLQOffIsLeftToTheNativeMechanism(t *testing.T) {
 		{"explicit fail, max attempts 7, dlq off", []babelqueue.AppOption{babelqueue.WithUnknownURNStrategy(babelqueue.StrategyFail), babelqueue.WithMaxAttempts(7)}, 1, 0, false},
 		{"delete, dlq off acks", []babelqueue.AppOption{babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDelete)}, 0, 1, false},
 		{"fail, dlq on writes raw then acks", []babelqueue.AppOption{babelqueue.WithDeadLetter(true)}, 0, 1, true},
-		{"dead_letter strategy, dlq off flag, writes raw then acks", []babelqueue.AppOption{babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)}, 0, 1, true},
+		{"dead_letter strategy, dlq off flag, is left to the native mechanism", []babelqueue.AppOption{babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)}, 1, 0, false},
+		{"dead_letter strategy, dlq on writes raw then acks", []babelqueue.AppOption{babelqueue.WithDeadLetter(true), babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)}, 0, 1, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -915,13 +917,13 @@ func TestAppVersionGatedDLQOffIsLeftToTheNativeMechanism(t *testing.T) {
 	}
 }
 
-// ADR-0037 decision 2 ("Go and Python"): with dead-lettering off (and not the dead_letter
-// strategy) a poison body - invalid JSON and an identity-less object - on a transport with the
+// ADR-0037 decision 2 ("Go and Python") and ADR-0044 decision 4: with dead-lettering off (the
+// dead_letter strategy included) a poison body - invalid JSON and an identity-less object - on a transport with the
 // NativeSettler capability gets the same native settle on the first delivery: no bounded retry,
 // no empty-envelope re-publish, no ack, nothing dropped.
 func TestAppPoisonDLQOffIsLeftToTheNativeMechanism(t *testing.T) {
 	for _, body := range []string{"not json at all", `{"data":{"a":1}}`, `{"job":"","data":{}}`, `[1,2]`} {
-		for _, strategy := range []string{babelqueue.StrategyFail, babelqueue.StrategyRelease} {
+		for _, strategy := range []string{babelqueue.StrategyFail, babelqueue.StrategyRelease, babelqueue.StrategyDeadLetter} {
 			t.Run(strategy+" "+body, func(t *testing.T) {
 				tr := &nativeSettleTransport{
 					InMemoryTransport: babelqueue.NewInMemoryTransport(),
@@ -955,7 +957,7 @@ func TestAppPoisonDLQOffIsLeftToTheNativeMechanism(t *testing.T) {
 
 	for name, opts := range map[string][]babelqueue.AppOption{
 		"dlq on":                      {babelqueue.WithDeadLetter(true)},
-		"dead_letter strategy":        {babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)},
+		"dlq on and dead_letter":      {babelqueue.WithDeadLetter(true), babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)},
 		"dlq on and release strategy": {babelqueue.WithDeadLetter(true), babelqueue.WithUnknownURNStrategy(babelqueue.StrategyRelease)},
 	} {
 		t.Run(name+" writes the ADR-0035 record then acks", func(t *testing.T) {

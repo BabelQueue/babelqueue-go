@@ -348,13 +348,37 @@ Unknown-URN strategy constants (`StrategyFail`, `StrategyDelete`,
 
 A delivery the runtime can neither process nor safely drop — a version-gated message (a
 `bq-schema-version` the consumer does not support) or a poison body — is dead-lettered as its raw
-body when dead-lettering is on (or `StrategyDeadLetter`), and dropped with an ack under
-`StrategyDelete`. With dead-lettering off, a transport that offers the optional `NativeSettler`
+body when dead-lettering is on (`WithDeadLetter(true)`), and dropped with an ack under
+`StrategyDelete`. `StrategyDeadLetter` does not turn dead-lettering on: with it off nothing is ever
+written to a DLQ. With dead-lettering off, a transport that offers the optional `NativeSettler`
 capability (the `sqs` and `azureservicebus` modules) is **not** acknowledged: the delivery is left to
 the broker's native mechanism (SQS: no `DeleteMessage`, visibility expiry then `RedrivePolicy`; Azure
 Service Bus: an explicit native `DeadLetter`), logged, never retried by the SDK. Every other transport
-acknowledges and drops a version-gated message as before, and retries a poison body up to
+acknowledges and drops a version-gated message, and retries a poison body up to
 `WithMaxAttempts` (ADR-0037).
+
+**A message the runtime drops is never dropped silently** (ADR-0044). With dead-lettering off,
+a message that exhausted its retries, an unknown URN (under `StrategyFail` once it used up its
+attempts, or at once under `StrategyDeadLetter`), and the version-gated or poison deliveries
+above are acknowledged and one **warning** is logged through `log/slog` with the fields `reason`
+(`exhausted`, `unknown_urn` or `dead_letter_disabled`), `meta_id`, `trace_id`, `queue` and, when
+known, `attempts` (omitted when there is no counter). `StrategyDelete` is the operator's explicit drop
+and logs nothing.
+
+**A broker that owns the next step keeps the message.** On a transport with the `NativeSettler`
+capability (`sqs`, `azureservicebus`), a message whose retries are exhausted, or whose unknown URN
+under `StrategyFail` used up its attempts, is **not** deleted and is **not** a drop when
+dead-lettering is off: on SQS nothing is called (no `DeleteMessage`), so visibility expiry redelivers
+it and the queue's `RedrivePolicy` takes over at `maxReceiveCount`; on Azure Service Bus the lock is
+abandoned (never an explicit `DeadLetter`), so `MaxDeliveryCount` moves it to `$DeadLetterQueue`. One
+warning (`reason` `exhausted` or `unknown_urn`, "left to the broker's native mechanism") is still logged
+per delivery. Without a `RedrivePolicy` an SQS message is redelivered until its retention period ends.
+`StrategyDeadLetter` with dead-lettering off stays an acknowledged, logged drop on every transport (it
+never writes a record).
+
+A JSON body that holds a `\uD800`-`\uDFFF` surrogate escape that is not part of a valid pair, in any
+string (a member name included), is poison (ADR-0045, I-JSON): `Decode` fails instead of replacing it
+with U+FFFD.
 
 ## Conformance
 

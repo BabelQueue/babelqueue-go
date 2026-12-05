@@ -41,7 +41,6 @@ func TestAppPoisonBodyIsDeadLetteredWrappedWithoutRetry(t *testing.T) {
 	}{
 		{"release", []babelqueue.AppOption{babelqueue.WithDeadLetter(true), babelqueue.WithUnknownURNStrategy(babelqueue.StrategyRelease)}},
 		{"fail", []babelqueue.AppOption{babelqueue.WithDeadLetter(true), babelqueue.WithUnknownURNStrategy(babelqueue.StrategyFail)}},
-		{"dead_letter strategy", []babelqueue.AppOption{babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)}},
 		{"dead_letter strategy and option", []babelqueue.AppOption{babelqueue.WithDeadLetter(true), babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)}},
 	}
 	for _, tc := range cases {
