@@ -303,7 +303,10 @@ func (r *caseRun) step(i int, s layoutStep) {
 			outcome = "empty"
 		default:
 			outcome = "delivered"
-			if h, ok := msg.Handle.(zsetHandle); ok && h.job == h.reserved {
+			// The delivery's own verdict: the script's {job, job} answer (A1) and a body the SDK
+			// can never hand to a handler (codec rejection, invalid UTF-8, no identity, no
+			// supported meta.schema_version: error-handling.md §7) are both flagged Poison.
+			if msg.Poison {
 				outcome = "poison"
 			}
 			handlerBody = msg.Body

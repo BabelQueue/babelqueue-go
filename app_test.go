@@ -360,7 +360,13 @@ func TestAppUndecodableBodyWithRouteURNIsPoison(t *testing.T) {
 // own (ADR-0032 §6 leaves the identity to the transport, e.g. the pulsar bq-job property).
 func TestAppRouteURNHandlesAnIdentitylessBody(t *testing.T) {
 	const routeURN = "urn:babel:orders:refunded"
-	for _, body := range []string{`{"trace_id":"t","data":{"order_id":1}}`, `{}`, `{"job":5}`} {
+	// The body still carries a supported meta.schema_version: a routing override names the
+	// handler, not the schema (see TestAppRouteURNDoesNotRescueAVersionlessBody).
+	for _, body := range []string{
+		`{"trace_id":"t","data":{"order_id":1},"meta":{"schema_version":1}}`,
+		`{"meta":{"schema_version":1}}`,
+		`{"job":5,"meta":{"schema_version":1}}`,
+	} {
 		tr := &routeTransport{
 			InMemoryTransport: babelqueue.NewInMemoryTransport(),
 			next:              &babelqueue.ReceivedMessage{Body: body, Queue: "orders", RouteURN: routeURN},

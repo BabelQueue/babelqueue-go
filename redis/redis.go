@@ -523,23 +523,29 @@ func zsetMessage(queue, job, reserved string) *babelqueue.ReceivedMessage {
 //     ADR-0036 decision 4, binding §1.1 "Identity-less body". It is poison like the others and is
 //     never routed as an unknown URN, so on_unknown_urn: delete and a disabled dead-letter have no
 //     effect on it.
+//   - A versionless or unsupported body: no `meta`, or a `meta.schema_version` that is missing,
+//     null or not 1 (error-handling.md §7). Cjson accepts it, the codec decodes it, but no handler
+//     may ever see it, so it is dead-lettered raw in every configuration like the others.
 func isPoisonHead(job, reserved string) bool {
 	if job == reserved || !utf8.ValidString(job) || !utf8.ValidString(reserved) {
 		return true
 	}
-	return !decodesWithIdentity(job)
+	return !decodesAsSupportedEnvelope(job)
 }
 
-// decodesWithIdentity is true when raw decodes into an envelope with a valid identity (a valid job
-// or urn alias, ADR-0032 §6). A body the codec rejects, and an identity-less body
-// ([babelqueue.ErrNoIdentity]), are both poison (ADR-0036 decision 4).
+// decodesAsSupportedEnvelope is true when raw decodes into an envelope the consumer can ever hand to a
+// handler: a valid identity (a valid job or urn alias, ADR-0032 §6) and a supported
+// meta.schema_version. A body the codec rejects, an identity-less body ([babelqueue.ErrNoIdentity])
+// and a body whose meta.schema_version is missing, null or not [babelqueue.SchemaVersion] (no
+// `meta` at all reads as 0, so it is unsupported too: message-envelope.md §8 rule 2,
+// error-handling.md §7) are all poison (ADR-0036 decision 4).
 //
 // It runs once per reservation and the App decodes the same body again right after: the extra
 // parse is the price of classifying poison where the bytes are still raw. The cost is measured
-// by BenchmarkDecodesWithIdentity and is small next to the Redis round trip of the reserve.
-func decodesWithIdentity(raw string) bool {
-	_, err := babelqueue.Decode([]byte(raw))
-	return err == nil
+// by BenchmarkDecodesAsSupportedEnvelope and is small next to the Redis round trip of the reserve.
+func decodesAsSupportedEnvelope(raw string) bool {
+	env, err := babelqueue.Decode([]byte(raw))
+	return err == nil && env.Meta.SchemaVersion == babelqueue.SchemaVersion
 }
 
 // deliveryCount is the attempt count of a zset reservation: the head's attempts plus one. A
@@ -584,7 +590,9 @@ func (t *Transport) reserveLegacy(ctx context.Context, queue string, now float64
 // delivery in every configuration (binding §1.1: poison instead of loss), the same route the
 // zset layout uses. A stored value that is not valid UTF-8 is poison too, even when the codec can
 // decode it (binding §1.1 "Invalid UTF-8"). An identity-less body (ErrNoIdentity) is poison too
-// (ADR-0036 decision 4, binding §1.1 "Identity-less body"), in every configuration.
+// (ADR-0036 decision 4, binding §1.1 "Identity-less body"), and so is a versionless or unsupported
+// one (no `meta`, or a `meta.schema_version` that is missing, null or not 1: error-handling.md §7),
+// in every configuration.
 func (t *Transport) legacyMessage(queue, raw, token string) *babelqueue.ReceivedMessage {
 	if !utf8.ValidString(raw) {
 		// Invalid UTF-8 is poison (binding §1.1 K-G). Do not unframe: decoding the frame's JSON
@@ -603,7 +611,7 @@ func (t *Transport) legacyMessage(queue, raw, token string) *babelqueue.Received
 		Queue:   queue,
 		Handle:  legacyHandle{raw: raw, token: token},
 		Headers: headers,
-		Poison:  !decodesWithIdentity(body),
+		Poison:  !decodesAsSupportedEnvelope(body),
 	}
 }
 
