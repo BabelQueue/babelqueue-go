@@ -224,9 +224,9 @@ func runLayoutCase(t *testing.T, c layoutCase) {
 
 func (r *caseRun) allKeys() []string {
 	q := r.queue
-	keys := []string{q, q + ":processing", q + ":processing:deadlines", q + ".dlq"}
+	keys := []string{q, q + ":processing", q + ":processing:deadlines", q + ".dlq", q + ".dlq:notify"}
 	lk := LaravelKeys(DefaultKeyPrefix, q)
-	return append(keys, lk.Ready, lk.Delayed, lk.Reserved, lk.Notify, lk.Ready+".dlq")
+	return append(keys, lk.Ready, lk.Delayed, lk.Reserved, lk.Notify, lk.Ready+".dlq", lk.Ready+".dlq:notify")
 }
 
 // cleanup deletes only this case's own keys (never FLUSHDB: the broker may be shared).
@@ -336,6 +336,9 @@ func (r *caseRun) step(i int, s layoutStep) {
 		case "ack":
 			err = r.tr.Ack(r.ctx, msg)
 		case "dead_letter":
+			// The DLQ is the App's DEFAULT one (ADR-0043): this transport is not a
+			// DeadLetterNamer, so the App writes to `<queue>.dlq` and the transport maps that
+			// name through the layout. No explicit DLQ queue or key is configured here.
 			err = r.tr.DeadLetter(r.ctx, msg, r.queue+".dlq", msg.Body)
 		}
 		if err != nil {
@@ -429,9 +432,23 @@ func (r *caseRun) assert(label string, s layoutStep, outcome, handlerBody string
 		case "dlq_count":
 			var want int64
 			mustUnmarshal(t, raw, &want)
-			n, err := rc.LLen(ctx, r.queue+".dlq").Result()
+			n, err := rc.LLen(ctx, r.dlqKey()).Result()
 			if err != nil || n != want {
 				t.Errorf("%s: dlq_count = %d (%v), want %d", label, n, err, want)
+			}
+		case "dlq_notify_count":
+			var want int64
+			mustUnmarshal(t, raw, &want)
+			n, err := rc.LLen(ctx, r.dlqNotifyKey()).Result()
+			if err != nil || n != want {
+				t.Errorf("%s: dlq_notify_count = %d (%v), want %d", label, n, err, want)
+			}
+		case "other_layout_dlq_count":
+			var want int64
+			mustUnmarshal(t, raw, &want)
+			n, err := rc.LLen(ctx, r.otherLayoutDLQKey()).Result()
+			if err != nil || n != want {
+				t.Errorf("%s: other_layout_dlq_count = %d (%v), want %d", label, n, err, want)
 			}
 		case "delayed":
 			r.assertZset(label, "delayed", r.keys.Delayed, raw, false)
@@ -453,6 +470,31 @@ func (r *caseRun) assert(label string, s layoutStep, outcome, handlerBody string
 }
 
 func (r *caseRun) processingKey() string { return r.queue + ":processing" }
+
+// The DLQ keys below are literal on purpose (broker-bindings.md §1.1; ADR-0043): they must not be
+// derived from the transport's own key functions, or a drifting derivation would pass its own assert.
+
+// dlqKey is the default DLQ list of the case's layout: the zset layout writes `<queue>.dlq` as an
+// ordinary queue (`queues:<queue>.dlq`), the legacy layout the bare `<queue>.dlq`.
+func (r *caseRun) dlqKey() string {
+	if r.c.Layout == "zset" {
+		return "queues:" + r.queue + ".dlq"
+	}
+	return r.queue + ".dlq"
+}
+
+// dlqNotifyKey is the wake-up list of that DLQ: only the zset layout has one.
+func (r *caseRun) dlqNotifyKey() string {
+	return r.dlqKey() + ":notify"
+}
+
+// otherLayoutDLQKey is the DLQ key the other layout would use; it must stay empty.
+func (r *caseRun) otherLayoutDLQKey() string {
+	if r.c.Layout == "zset" {
+		return r.queue + ".dlq"
+	}
+	return "queues:" + r.queue + ".dlq"
+}
 
 func (r *caseRun) distinctTokens() bool {
 	members, err := r.tr.client.ZRange(r.ctx, r.queue+":processing:deadlines", 0, -1).Result()

@@ -43,6 +43,9 @@ now depends on the transport and the configuration:
   processing-sweep fixture now carries a valid `meta`). The conformance runner derives a reserve step's `poison`
   outcome from the delivery's own `Poison` flag. `BQ_CONFORMANCE_VERSION` is `1.12.0` in `ci.yml` and `release.yml`
   (`fetch.sh` is unchanged, so `BQ_FETCH_SH_SHA256` stays).
+- The Redis conformance runner asserts the `redis_layout.dlq_key` (zset) and `legacy_dlq_key` (legacy) blocks (ADR-0043): the default
+  DLQ is `queues:<queue>.dlq` plus one `:notify` token in the zset layout and the bare `<queue>.dlq` without a notify list in the
+  legacy one, asserted with literal keys. No transport change was needed.
 
 ## [1.21.0] - 2026-11-11
 
