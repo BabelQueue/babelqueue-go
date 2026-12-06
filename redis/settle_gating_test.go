@@ -208,9 +208,11 @@ func TestLegacyDeadLetterIsGatedLateConsumer(t *testing.T) {
 	}
 }
 
-// MAJOR 3: a delayed (delay > 0) release in the default layout is a gated move, not an
-// ErrReleaseUnsupported republish+ack. A late consumer's release re-queues nothing; the owner's
-// release re-queues the message exactly once (the layout has no delayed set, so it is immediate).
+// MAJOR 3: a delayed (delay > 0) release in the default layout is a gated step, not an
+// ErrReleaseUnsupported republish+ack. A late consumer's release changes nothing; the owner's
+// release re-arms its reservation (the layout has no delayed set): the item stays on :processing
+// with attempts+1 and a new deadline member floor(now)+delay, and the sweep returns it to the ready
+// list exactly once when that deadline passes.
 func TestLegacyDelayedReleaseIsGated(t *testing.T) {
 	f := newLive(t)
 	a, b, first, second := legacyLate(t, f)
@@ -226,8 +228,28 @@ func TestLegacyDelayedReleaseIsGated(t *testing.T) {
 	if err := b.releaseAt(f.ctx, second, 5*time.Second, 1012); err != nil {
 		t.Fatalf("owner release: %v", err)
 	}
-	if n, _ := f.c.LLen(f.ctx, f.queue).Result(); n != 1 {
-		t.Fatalf("ready = %d, want exactly 1 re-queued copy", n)
+	if n, _ := f.c.LLen(f.ctx, f.queue).Result(); n != 0 {
+		t.Fatalf("ready = %d, want 0: a delayed release waits for its deadline", n)
+	}
+	if n, _ := f.c.LLen(f.ctx, f.queue+":processing").Result(); n != 1 {
+		t.Fatalf("processing = %d, want the re-armed item", n)
+	}
+	members, _ := f.c.ZRangeWithScores(f.ctx, f.queue+":processing:deadlines", 0, -1).Result()
+	if len(members) != 1 || members[0].Score != 1017 {
+		t.Fatalf("deadlines = %+v, want one member scored floor(1012)+5 = 1017", members)
+	}
+	if err := b.sweep(f.ctx, f.queue, 1016); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := f.c.LLen(f.ctx, f.queue).Result(); n != 0 {
+		t.Fatalf("ready = %d before the deadline", n)
+	}
+	if err := b.sweep(f.ctx, f.queue, 1017); err != nil {
+		t.Fatal(err)
+	}
+	ready, _ := f.c.LRange(f.ctx, f.queue, 0, -1).Result()
+	if len(ready) != 1 || !strings.Contains(ready[0], `"attempts":3`) {
+		t.Fatalf("ready = %q, want exactly one copy with attempts 3 (2 + the release)", ready)
 	}
 	if n, _ := f.c.LLen(f.ctx, f.queue+":processing").Result(); n != 0 {
 		t.Fatalf("processing residue: %d", n)

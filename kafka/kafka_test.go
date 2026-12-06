@@ -567,8 +567,9 @@ func TestRetryRepublishFailureDoesNotCommit(t *testing.T) {
 	log := &offsetLog{records: []kafkago.Message{rec}}
 	w := &failingWriter{}
 
+	// Retry tiers configured: the App's retry is a re-publish (without tiers it is in place).
 	tr, err := New(WithWriter(w), WithReaderFactory(func(string) Reader { return log.newReader() }),
-		WithMaxWaitTime(20*time.Millisecond))
+		WithMaxWaitTime(20*time.Millisecond), WithRetryTiers(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

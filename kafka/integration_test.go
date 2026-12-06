@@ -249,6 +249,76 @@ func TestIntegrationHandlerErrorDeadLettersAfterMaxTries(t *testing.T) {
 	}
 }
 
+// Without retry tiers a failing handler is retried IN PLACE (broker-bindings.md section 6.5 "No
+// tiers", ADR-0044): the same record is delivered again, nothing is re-published, the offset moves
+// only at the cap, with a DLQ record (dead_letter.attempts 3, written before the commit) or - DLQ
+// off - a commit and a logged drop. The work topic therefore keeps exactly the one record.
+func TestIntegrationNoTiersRetriesInPlace(t *testing.T) {
+	brokers := integrationBrokers(t)
+	for _, withDLQ := range []bool{true, false} {
+		name := "dlq off"
+		if withDLQ {
+			name = "dlq on"
+		}
+		t.Run(name, func(t *testing.T) {
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			queue := "bq-it-inplace-" + suffix
+			dlq := queue + ".dlq"
+			group := "bq-it-group-" + suffix
+			createTopics(t, brokers, queue, dlq)
+
+			tr, err := New(WithBrokers(brokers...), WithWriter(isolatedWriter(t, brokers)), WithGroupID(group))
+			if err != nil {
+				t.Fatal(err)
+			}
+			const maxTries = 3
+			var calls atomic.Int32
+			app := babelqueue.NewApp(tr,
+				babelqueue.WithDefaultQueue(queue),
+				babelqueue.WithMaxAttempts(maxTries),
+				babelqueue.WithDeadLetter(withDLQ),
+				babelqueue.WithPollTimeout(2*time.Second),
+			)
+			app.Handle(integrationURN, func(context.Context, babelqueue.Envelope) error {
+				calls.Add(1)
+				return fmt.Errorf("boom")
+			})
+			startApp(t, app, queue)
+			if _, err := app.Publish(context.Background(), integrationURN, map[string]any{"marker": suffix}, babelqueue.WithQueue(queue)); err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+
+			if withDLQ {
+				rec := decodeObject(t, readDLQ(t, brokers, dlq, 60*time.Second).Value)
+				dl, _ := rec["dead_letter"].(map[string]any)
+				if dl["reason"] != "failed" || dl["attempts"] != float64(maxTries) {
+					t.Fatalf("dead_letter = %v, want reason failed and attempts %d", dl, maxTries)
+				}
+			}
+			deadline := time.Now().Add(60 * time.Second)
+			for committedOffset(t, brokers, group, queue) < 1 {
+				if time.Now().After(deadline) {
+					t.Fatal("the offset was not committed at the cap")
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			if got := calls.Load(); got != maxTries {
+				t.Errorf("handler calls = %d, want %d deliveries of the one record", got, maxTries)
+			}
+			// waitForRecords rides out the metadata window of a fresh topic; any re-publish would have
+			// landed long before the commit above, so the count is final.
+			if work := waitForRecords(t, brokers, queue, 1, 30*time.Second); len(work) != 1 {
+				t.Errorf("work topic holds %d records, want only the original (nothing is re-published)", len(work))
+			}
+			if !withDLQ {
+				if dlqRecs := fetchRecords(t, brokers, dlq); len(dlqRecs) != 0 {
+					t.Errorf("DLQ holds %d records with dead-lettering off, want none", len(dlqRecs))
+				}
+			}
+		})
+	}
+}
+
 // committedOffset returns the consumer group's committed offset on partition 0 of topic, or -1
 // when nothing has been committed yet.
 func committedOffset(t *testing.T, brokers []string, group, topic string) int64 {
@@ -539,7 +609,11 @@ func TestIntegrationRecordKeySurvivesRetryDLQAndRedrive(t *testing.T) {
 				}
 			}
 
-			tr, err := New(WithBrokers(brokers...), WithWriter(isolatedWriter(t, brokers)), WithGroupID("bq-it-group-"+suffix))
+			// Retry tiers configured (never drained here): the App's retry is the re-publish onto the
+			// work topic whose key this test follows. Without tiers a handler failure is retried in
+			// place and writes nothing (TestIntegrationNoTiersRetriesInPlace).
+			tr, err := New(WithBrokers(brokers...), WithWriter(isolatedWriter(t, brokers)), WithGroupID("bq-it-group-"+suffix),
+				WithRetryTiers(5*time.Second))
 			if err != nil {
 				t.Fatal(err)
 			}

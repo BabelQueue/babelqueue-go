@@ -27,12 +27,17 @@ func TestRepublishPreservesRecordKey(t *testing.T) {
 		body      func(t *testing.T) string
 		headers   []kafkago.Header
 		opts      []babelqueue.AppOption
+		txOpts    []Option
 		wantTopic string
 	}{
 		{
+			// With retry tiers configured the App's retry is still a re-publish onto the work topic;
+			// without tiers a handler failure is retried in place and writes nothing (see
+			// inplace_retry_test.go).
 			name:      "retry",
 			body:      func(t *testing.T) string { return sampleBody(t, 0) },
 			opts:      []babelqueue.AppOption{babelqueue.WithMaxAttempts(3)},
+			txOpts:    []Option{WithRetryTiers(5 * time.Second)},
 			wantTopic: "orders",
 		},
 		{
@@ -62,8 +67,8 @@ func TestRepublishPreservesRecordKey(t *testing.T) {
 				rec := kafkago.Message{Topic: "orders", Key: k.key, Value: []byte(p.body(t)), Headers: p.headers}
 				fr := &fakeReader{messages: []kafkago.Message{rec}}
 				fw := &fakeWriter{}
-				tr, err := New(WithWriter(fw), WithReaderFactory(func(string) Reader { return fr }),
-					WithMaxWaitTime(20*time.Millisecond))
+				tr, err := New(append([]Option{WithWriter(fw), WithReaderFactory(func(string) Reader { return fr }),
+					WithMaxWaitTime(20 * time.Millisecond)}, p.txOpts...)...)
 				if err != nil {
 					t.Fatal(err)
 				}

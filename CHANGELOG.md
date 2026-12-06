@@ -9,7 +9,7 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
-## [1.23.0] - 2026-12-05
+## [1.23.0, kafka 1.8.0, redis 1.7.0] - 2026-12-05
 
 ### Changed
 
@@ -38,6 +38,33 @@ The envelope wire format is versioned separately by `meta.schema_version`
   warning with the expected `reason`, `meta.id`, `trace_id` and queue. `BQ_CONFORMANCE_VERSION` is `1.13.0` in `ci.yml`
   and `release.yml`; until the conformance release `v1.13.0` is published the `fetch.sh --check` step cannot pass.
 
+- **New optional transport capability `InPlaceRetrier` (core), implemented by `kafka` and `redis`.** For a handler failure
+  or an unknown URN under `StrategyFail` below the cap, `App` first offers the transport the retry
+  (`RetryInPlace(ctx, msg, next, delay)`), before `Releaser` and before a re-publish; a transport that declines (handled
+  `false`) or returns `ErrReleaseUnsupported` keeps the previous path, so no existing transport changes unless it opts in.
+- **`kafka`: without retry tiers a failing handler is retried in place, never re-published (broker-bindings 6.5 "No tiers",
+  ADR-0044).** The old behaviour re-published the record to the work topic with `attempts + 1`, which the contract forbids.
+  Now the offset is not committed and the same record is handed out again by `Pop` (no consumer-group rebalance) with an
+  in-process delivery count in `ReceivedMessage.DeliveryCount` (per partition and offset, the first delivery included; the
+  `App` takes the larger of it and the attempts the record already carries, so the cap counts both). At `WithMaxAttempts`
+  the DLQ record is written (`reason: failed`, `dead_letter.attempts` = the counted value) and then the offset committed;
+  with dead-lettering off the offset is committed and one `reason=exhausted` warning is logged (an unknown URN under
+  `fail` ends the same way with `reason=unknown_urn`, so the partition never stalls). A failed DLQ write is not a handler
+  failure: the record is rewound without adding to the count. The count is process-local (a restart starts the record at
+  one again). `bq-attempts` and the body are not changed, nothing is written to the work topic. With `WithRetryTiers`
+  configured the transport declines and the App keeps its re-publish. `StrategyRelease` is unchanged.
+- **`redis` (default `:processing` layout): a failed handler below the cap is counted and delayed (broker-bindings 1.7,
+  ADR-0044 decision 6).** It used to be moved back to the ready list at once with `attempts + 1`, so a transient failure used
+  up `WithMaxAttempts` within milliseconds. The reservation is now re-armed behind the deadline-member gate: the body with
+  `attempts + 1` replaces the `:processing` item and the deadline member is rewritten with the score `floor(now) + delay`,
+  where `delay` is the retry backoff (`WithRetryBackoff`) when set and the `retry_after` lease otherwise, so with defaults
+  a retry waits `retry_after` (90 s); the sweep returns it to the ready list when the deadline passes. With
+  `WithoutRetryAfter` (null) or `WithRetryAfter(0)` and no backoff there is no delay to wait out, so it goes back to the ready list at once, counted. An explicit
+  `Release` with a delay now re-arms the same way (it used to ignore the delay), and `Release` with delay 0 still returns
+  the item at once (`legacy_release_gate`). The Laravel layout is unchanged (its delayed set serves the release delay).
+  Upgrade note: tests or workers that relied on an immediate redelivery of a failed legacy item now wait for the lease.
+- The transport modules need `babelqueue-go` >= 1.23.0 in their `go.mod` for the `InPlaceRetrier` capability to be called.
+
 **Upgrade note (a MINOR).** `WithUnknownURNStrategy(StrategyDeadLetter)` used to write the DLQ record even when
 `WithDeadLetter` was off (the option was "the DLQ target stays writable"); it now **drops and logs**
 (`reason=dead_letter_disabled`): set `WithDeadLetter(true)` to keep the record. The same holds for a poison body and for a
@@ -45,8 +72,8 @@ version-gated delivery under that strategy (the raw version-gate forward needs `
 the `NativeSettler` capability (SQS, Azure Service Bus) they are now left to the native mechanism like under `fail`.
 Operators will see one warning per dropped message with the DLQ off.
 
-The transport modules (`redis`, `amqp`, `sqs`, `azureservicebus`, `pulsar`, `kafka`, `artemis`) delegate every settle
-decision to `App` and need no code change; they pick the behaviour up once their `go.mod` requires core 1.23.0 or later.
+The other transport modules (`amqp`, `sqs`, `azureservicebus`, `pulsar`, `artemis`) delegate every settle decision to
+`App` and need no code change; they pick the behaviour up once their `go.mod` requires core 1.23.0 or later.
 
 ### Fixed
 

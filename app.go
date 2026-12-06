@@ -894,12 +894,20 @@ func (a *App) retryOrDeadLetter(ctx context.Context, msg *ReceivedMessage, env E
 	env.Attempts++
 
 	if env.Attempts < a.maxAttempts {
-		// A Releaser redelivers the original in place; the broker's own receive
-		// count then carries the incremented attempt (no re-publish, no ack).
-		if a.release(ctx, msg, retryDelay(a.retryBackoff, a.retryMultiplier, a.retryBackoffMax, a.retryJitter, env.Attempts, rand.Float64)) {
+		body, encodeErr := env.Encode()
+		delay := retryDelay(a.retryBackoff, a.retryMultiplier, a.retryBackoffMax, a.retryJitter, env.Attempts, rand.Float64)
+		// An InPlaceRetrier keeps the failed delivery where it is (Kafka without retry tiers: the
+		// record is read again; Redis default layout: the reservation is re-armed, counted and
+		// delayed), so nothing is re-published to the work queue.
+		if encodeErr == nil && a.retryInPlace(ctx, msg, string(body), delay) {
 			return
 		}
-		body, err := env.Encode()
+		// A Releaser redelivers the original in place; the broker's own receive
+		// count then carries the incremented attempt (no re-publish, no ack).
+		if a.release(ctx, msg, delay) {
+			return
+		}
+		err := encodeErr
 		if err == nil {
 			err = a.republish(ctx, msg, msg.Queue, string(body))
 		}
@@ -934,6 +942,25 @@ func (a *App) retryOrDeadLetter(ctx context.Context, msg *ReceivedMessage, env E
 	}
 	// Anything else: a terminal drop (ack so it leaves the queue), never a silent one (ADR-0044).
 	a.terminalDrop(ctx, msg, env, reason, env.Attempts)
+}
+
+// retryInPlace offers a retry to the transport's [InPlaceRetrier] capability and reports whether
+// it took it. An error other than [ErrReleaseUnsupported] leaves the message unsettled and handed
+// back to the broker (the same way a failed re-publish does), which also counts as taken.
+func (a *App) retryInPlace(ctx context.Context, msg *ReceivedMessage, next string, delay time.Duration) bool {
+	ip, ok := a.transport.(InPlaceRetrier)
+	if !ok {
+		return false
+	}
+	handled, err := ip.RetryInPlace(ctx, msg, next, delay)
+	switch {
+	case err == nil:
+		return handled
+	case errors.Is(err, ErrReleaseUnsupported):
+		return false
+	}
+	a.leaveRepublishUnsettled(ctx, msg, err, "a message for in-place retry")
+	return true
 }
 
 // leaveToBroker hands a message whose retries are exhausted (or whose unknown URN under
