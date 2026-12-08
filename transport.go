@@ -122,6 +122,24 @@ type Releaser interface {
 	Release(ctx context.Context, msg *ReceivedMessage, delay time.Duration) error
 }
 
+// InPlaceRetrier is an optional [Transport] capability: retry a failed delivery where it is,
+// without re-publishing it to its queue. The [App] asks it, before [Releaser], for a handler
+// failure and for an unknown URN under [StrategyFail] while the attempts are below the cap
+// (WithMaxAttempts). next is the body re-encoded with attempts + 1, as a re-publish would carry it;
+// delay is the retry delay the App computed from its backoff settings (0 = none).
+//
+// handled reports whether the transport took the retry: true means msg stays unacknowledged and
+// the transport redelivers it (Kafka: the record is read again, its offset not committed, with an
+// in-process delivery count in [ReceivedMessage.DeliveryCount], broker-bindings §6.5 "No tiers";
+// Redis default layout: the reservation is re-armed with the body counted and a new deadline of
+// floor(now) + delay, or the lease when there is no delay, §1.7). false (and a nil error) means "not for this configuration" (Kafka with retry
+// tiers, the Redis Laravel layout): the App then continues with [Releaser] or a re-publish + ack.
+// [ErrReleaseUnsupported] is treated like false; any other error leaves the message unsettled,
+// handed back to the broker like a failed re-publish. It never deletes or acknowledges msg.
+type InPlaceRetrier interface {
+	RetryInPlace(ctx context.Context, msg *ReceivedMessage, next string, delay time.Duration) (handled bool, err error)
+}
+
 // DeadLetterer is an optional [Transport] capability: write body to dlqQueue and settle msg
 // (the equivalent of an ack) in one gated step. A transport whose acknowledgement is only valid
 // for the consumer that still owns the reservation (Redis: the deadline-member gate of

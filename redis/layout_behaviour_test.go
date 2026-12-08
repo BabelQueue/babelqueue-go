@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,6 +75,13 @@ type layoutStep struct {
 	Body        string                     `json:"body"`
 	Reservation json.RawMessage            `json:"reservation"`
 	Expect      map[string]json.RawMessage `json:"expect"`
+
+	// The `terminal` op (1.13.0, ADR-0044): the SDK's consumer settles the reservation with
+	// dead-lettering OFF.
+	Trigger      string `json:"trigger"`
+	MaxAttempts  int    `json:"max_attempts"`
+	DeadLetter   bool   `json:"dead_letter"`
+	OnUnknownURN string `json:"on_unknown_urn"`
 }
 
 func loadLayoutBlocks(t *testing.T) map[string]layoutBlock {
@@ -148,6 +157,10 @@ type caseRun struct {
 	keys  Keys // zset layout key names
 	warns []string
 	held  map[string]heldMessage
+	// logged holds the warning-level records captured while the last `terminal` step ran.
+	logged []string
+	// loggedBody is the body the `terminal` step settled (its meta.id and trace_id are asserted).
+	loggedBody string
 }
 
 type heldMessage struct{ msg any }
@@ -327,6 +340,8 @@ func (r *caseRun) step(i int, s layoutStep) {
 		if err := r.tr.publishDelayedAt(r.ctx, r.queue, s.Body, secondsToDuration(s.Delay), s.Now); err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
+	case "terminal":
+		r.terminal(label, s)
 	case "release", "ack", "dead_letter":
 		msg := r.reservation(label, s)
 		var err error
@@ -456,6 +471,12 @@ func (r *caseRun) assert(label string, s layoutStep, outcome, handlerBody string
 			r.assertZset(label, "reserved", r.keys.Reserved, raw, false)
 		case "deadlines":
 			r.assertZset(label, "deadlines", r.queue+":processing:deadlines", raw, true)
+		case "logged":
+			var want struct {
+				Reason string `json:"reason"`
+			}
+			mustUnmarshal(t, raw, &want)
+			r.assertLogged(label, want.Reason)
 		case "tokens_distinct":
 			var want bool
 			mustUnmarshal(t, raw, &want)
@@ -635,5 +656,127 @@ func TestRedisDelayConformance(t *testing.T) {
 				t.Errorf("delayScore(%v, %vs) = %d, want %d", c.Now, c.Delay, got, c.ExpectScore)
 			}
 		})
+	}
+}
+
+// heldDelivery is the one-shot Pop of the `terminal` step: the App consumes the reservation the
+// case already holds, through the REAL transport (Ack, Release, DeadLetter keep their gates).
+type heldDelivery struct {
+	*Transport
+	msg *babelqueue.ReceivedMessage
+}
+
+func (h *heldDelivery) Pop(context.Context, string, time.Duration) (*babelqueue.ReceivedMessage, error) {
+	m := h.msg
+	h.msg = nil
+	return m, nil
+}
+
+// warnCapture collects the warning-level slog records of one step as "message key=value ..." text.
+type warnCapture struct {
+	mu   sync.Mutex
+	recs []string
+}
+
+func (c *warnCapture) Enabled(context.Context, slog.Level) bool { return true }
+func (c *warnCapture) WithAttrs([]slog.Attr) slog.Handler       { return c }
+func (c *warnCapture) WithGroup(string) slog.Handler            { return c }
+func (c *warnCapture) Handle(_ context.Context, rec slog.Record) error {
+	if rec.Level < slog.LevelWarn {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString(rec.Message)
+	rec.Attrs(func(a slog.Attr) bool {
+		fmt.Fprintf(&b, " %s=%s", a.Key, a.Value.String())
+		return true
+	})
+	c.mu.Lock()
+	c.recs = append(c.recs, b.String())
+	c.mu.Unlock()
+	return nil
+}
+
+// terminal runs the SDK's real consumer path (an App over the real transport) on a held
+// reservation with dead-lettering OFF (conformance 1.13.0, blocks dlq_disabled and
+// legacy_dlq_disabled; ADR-0044): the trigger is a handler that always throws or no handler at
+// all, the unknown-URN strategy and the attempt cap come from the step.
+func (r *caseRun) terminal(label string, s layoutStep) {
+	t := r.t
+	t.Helper()
+	msg := r.reservation(label, s)
+	if lit := (struct{ Token, Raw string }{}); json.Unmarshal(s.Reservation, &lit) == nil && lit.Raw != "" {
+		// An explicit {token, raw} (the legacy blocks): build the delivery the way the real
+		// reserve does, so the transport's own poison classification applies.
+		msg = r.tr.legacyMessage(r.queue, lit.Raw, lit.Token)
+	}
+	if s.DeadLetter {
+		t.Fatalf("%s: terminal runs with dead_letter false only", label)
+	}
+	r.loggedBody = msg.Body
+	var env struct {
+		Job string `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(msg.Body), &env); err != nil {
+		t.Fatalf("%s: the held body is not JSON: %v", label, err)
+	}
+
+	opts := []babelqueue.AppOption{
+		babelqueue.WithDeadLetter(false),
+		babelqueue.WithMaxAttempts(s.MaxAttempts),
+		babelqueue.WithRewindPause(0),
+	}
+	if s.OnUnknownURN != "" {
+		opts = append(opts, babelqueue.WithUnknownURNStrategy(s.OnUnknownURN))
+	}
+	app := babelqueue.NewApp(&heldDelivery{Transport: r.tr, msg: msg}, opts...)
+	switch s.Trigger {
+	case "handler_fails":
+		app.Handle(env.Job, func(context.Context, babelqueue.Envelope) error { return fmt.Errorf("conformance: handler failure") })
+	case "unknown_urn":
+		// no handler for the body's URN
+	default:
+		t.Fatalf("%s: unknown trigger %q", label, s.Trigger)
+	}
+
+	capture := &warnCapture{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(capture))
+	warnsBefore := len(r.warns)
+	_, err := app.Drain(r.ctx, r.queue, 1)
+	slog.SetDefault(prev)
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+	// The transport's own warnings (an expired reservation) are warning-level records too.
+	r.logged = append([]string(nil), capture.recs...)
+	r.logged = append(r.logged, r.warns[warnsBefore:]...)
+}
+
+// assertLogged asserts expect.logged: EXACTLY ONE warning-level record was written during the
+// terminal step, its `reason` equals want (a field value or the substring `reason=<want>`) and it
+// carries the body's meta.id, trace_id and the queue name.
+func (r *caseRun) assertLogged(label, want string) {
+	t := r.t
+	t.Helper()
+	if len(r.logged) != 1 {
+		t.Errorf("%s: logged %d warning records %q, want exactly 1", label, len(r.logged), r.logged)
+		return
+	}
+	rec := r.logged[0]
+	if !strings.Contains(rec, "reason="+want) {
+		t.Errorf("%s: record %q does not carry reason=%s", label, rec, want)
+	}
+	var body struct {
+		TraceID string `json:"trace_id"`
+		Meta    struct {
+			ID string `json:"id"`
+		} `json:"meta"`
+	}
+	mustUnmarshal(t, json.RawMessage(r.loggedBody), &body)
+	for name, sub := range map[string]string{"meta.id": body.Meta.ID, "trace_id": body.TraceID, "queue": r.queue} {
+		if sub == "" || !strings.Contains(rec, sub) {
+			t.Errorf("%s: record %q does not contain the %s %q", label, rec, name, sub)
+		}
 	}
 }

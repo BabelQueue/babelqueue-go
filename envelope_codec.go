@@ -133,6 +133,12 @@ func decodeEnvelope(raw []byte) (Envelope, error) {
 	if isJSONNull(raw) {
 		return Envelope{}, nil
 	}
+	// ADR-0045 (I-JSON, RFC 7493 section 2.1): a surrogate escape that is not part of a valid pair,
+	// in ANY string (a member name included), makes the body poison. encoding/json would turn it
+	// into U+FFFD without a word, so the raw text is scanned first.
+	if hasLoneSurrogateEscape(raw) {
+		return Envelope{}, errLoneSurrogate
+	}
 
 	var (
 		env               Envelope
@@ -349,6 +355,86 @@ func (d *DeadLetter) UnmarshalJSON(raw []byte) error {
 }
 
 var errInvalidJSON = errors.New("babelqueue: invalid JSON")
+
+// errLoneSurrogate is the poison cause of a body holding a surrogate escape (\uD800-\uDFFF) that is
+// not part of a valid pair (ADR-0045).
+var errLoneSurrogate = errors.New("babelqueue: lone surrogate escape in a JSON string")
+
+// hasLoneSurrogateEscape reports whether the JSON text raw holds, inside any string literal, a
+// \uXXXX escape for a surrogate code unit that is not part of a valid pair: a lone high, a lone
+// low, a high followed by anything but an escaped low, or a reversed pair (ADR-0045). Hex digits
+// are case-insensitive; an escaped backslash is not an escape start (a backslash, a backslash and
+// "ud800" make six plain characters); the code units U+D7FF and U+E000, just outside the surrogate
+// range, are not surrogates. Text outside strings is skipped, so it needs no escape handling.
+//
+// raw must already be syntactically valid JSON (every backslash is followed by a character and a
+// \u by four hex digits); on anything else the scan stays in bounds and answers false.
+func hasLoneSurrogateEscape(raw []byte) bool {
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return false // no escape at all: the common case costs one memchr
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '"' {
+			continue
+		}
+		for i++; i < len(raw) && raw[i] != '"'; {
+			if raw[i] != '\\' {
+				i++
+				continue
+			}
+			if i+1 >= len(raw) {
+				return false
+			}
+			if raw[i+1] != 'u' {
+				i += 2 // \" \\ \/ \b \f \n \r \t
+				continue
+			}
+			cp, ok := hex4(raw, i+2)
+			if !ok {
+				return false
+			}
+			i += 6
+			switch {
+			case cp >= 0xD800 && cp <= 0xDBFF:
+				if i+1 >= len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+					return true
+				}
+				lo, ok := hex4(raw, i+2)
+				if !ok {
+					return false
+				}
+				if lo < 0xDC00 || lo > 0xDFFF {
+					return true
+				}
+				i += 6
+			case cp >= 0xDC00 && cp <= 0xDFFF:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hex4 parses the four hex digits at raw[at:at+4].
+func hex4(raw []byte, at int) (rune, bool) {
+	if at+4 > len(raw) {
+		return 0, false
+	}
+	var cp rune
+	for _, c := range raw[at : at+4] {
+		switch {
+		case c >= '0' && c <= '9':
+			cp = cp<<4 | rune(c-'0')
+		case c >= 'a' && c <= 'f':
+			cp = cp<<4 | rune(c-'a'+10)
+		case c >= 'A' && c <= 'F':
+			cp = cp<<4 | rune(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return cp, true
+}
 
 // forEachMember calls fn for every member of the JSON object in raw, in document
 // order, with its exact (unescaped, case-sensitive) name and verbatim value.

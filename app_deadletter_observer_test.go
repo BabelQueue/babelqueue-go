@@ -148,7 +148,7 @@ func TestDeadLetterObserverBabelQueueDLQWrites(t *testing.T) {
 		{
 			name: "unknown urn under dead_letter",
 			msg:  func(t *testing.T) *babelqueue.ReceivedMessage { return obsMsg(obsBody(t, "urn:bq:orders:unknown")) },
-			opts: []babelqueue.AppOption{babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)},
+			opts: []babelqueue.AppOption{babelqueue.WithDeadLetter(true), babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter)},
 
 			wantReason: "unknown_urn",
 		},
@@ -417,7 +417,7 @@ func deadLetterUnknownURN(t *testing.T, metaQueue string) (*obsRecorder, []strin
 	}
 	rec := &obsRecorder{}
 	base := newObsBase(obsMsg(string(body)))
-	app := babelqueue.NewApp(base, babelqueue.WithDeadLetterObserver(rec.observe),
+	app := babelqueue.NewApp(base, babelqueue.WithDeadLetterObserver(rec.observe), babelqueue.WithDeadLetter(true),
 		babelqueue.WithUnknownURNStrategy(babelqueue.StrategyDeadLetter))
 	drain(t, app)
 	return rec, base.published["orders.dlq"]

@@ -314,7 +314,8 @@ return #val`)
 	// KEYS: ready, reserved, notify. ARGV: deadline score. Laravel's pop script (§1.1): LPOP the
 	// head; a head cjson cannot decode, or whose attempts is not a number, is written raw to
 	// :reserved and returned as {job, job} (A1, poison); otherwise attempts+1 is re-encoded into
-	// :reserved, one notify token is consumed and {job, reserved} is returned. Nothing after the
+	// :reserved and {job, reserved} is returned. Both branches consume one notify token, so a
+	// poison head leaves no stray wake-up behind (broker-bindings §1.1). Nothing after the
 	// LPOP may raise (Lua has no rollback): cjson.decode accepts 1e400 and NaN, but cjson.encode
 	// refuses to serialise them, so the encode is under pcall too and a body that cannot be
 	// re-encoded takes the poison path with its raw bytes.
@@ -334,6 +335,7 @@ if ok and type(payload) == 'table' and type(payload['attempts']) == 'number' the
   end
 end
 redis.call('zadd', KEYS[2], ARGV[1], job)
+redis.call('lpop', KEYS[3])
 return {job, job}`)
 
 	// KEYS: reserved, delayed. ARGV: reserved member, score, body. A2: leave :reserved and
@@ -388,6 +390,21 @@ return moved`)
 	legacyAckScript = goredis.NewScript(`
 if redis.call('zrem', KEYS[2], ARGV[1] .. ':' .. ARGV[2]) == 1 then
   redis.call('lrem', KEYS[1], 1, ARGV[2])
+  return 1
+end
+return 0`)
+
+	// KEYS: processing, deadlines. ARGV: token, raw, raw', deadline score. Gated re-arm (a failed
+	// handler or a delayed release below the cap, §1.7): after the gate, the reservation is kept and
+	// only its body changes - raw' (attempts + 1) takes the place of raw on :processing and the
+	// deadline member <token>:<raw'> replaces <token>:<raw> with a fresh score, so the sweep returns
+	// raw' to the ready list once that deadline passes. An orphan (raw is gone) only loses its member.
+	legacyRearmScript = goredis.NewScript(`
+if redis.call('zrem', KEYS[2], ARGV[1] .. ':' .. ARGV[2]) == 1 then
+  if redis.call('linsert', KEYS[1], 'BEFORE', ARGV[2], ARGV[3]) > 0 then
+    redis.call('lrem', KEYS[1], 1, ARGV[2])
+    redis.call('zadd', KEYS[2], ARGV[4], ARGV[1] .. ':' .. ARGV[3])
+  end
   return 1
 end
 return 0`)
@@ -755,8 +772,9 @@ func (t *Transport) publishDelayedAt(ctx context.Context, queue, body string, de
 //
 // Default layout: the release is a gated move back to the ready list with attempts+1 (the
 // deadline-member gate of §1.7: a consumer whose reservation expired releases nothing). That
-// layout has no delayed set, so a positive delay is not honoured — the message is re-queued
-// at once, exactly what the App's re-publish fallback did, but now behind the gate so an
+// layout has no delayed set, so a positive delay re-arms the reservation instead (the item is kept
+// on :processing with attempts+1 and its deadline member rewritten to floor(now)+delay: the sweep
+// returns it when that passes), and delay 0 re-queues it at once; both behind the gate so an
 // expired reservation can no longer produce a duplicate. A body that does not decode yields
 // [babelqueue.ErrReleaseUnsupported] here too: releasing it verbatim would never advance its
 // attempts (this layout has no delivery counter), so the App would redeliver it forever. The
@@ -789,9 +807,61 @@ func (t *Transport) releaseAt(ctx context.Context, msg *babelqueue.ReceivedMessa
 		if err != nil {
 			return err
 		}
+		if delay > 0 {
+			// An explicit release delay re-arms the reservation (floor(now) + delay); delay 0 is
+			// a release at once (conformance legacy_release_gate).
+			return t.rearm(ctx, msg.Queue, h, framed, delayScore(now, delay))
+		}
 		return t.gatedMove(ctx, msg.Queue, h, t.Keys(msg.Queue).Ready, framed)
 	}
 	return babelqueue.ErrReleaseUnsupported
+}
+
+// RetryInPlace implements [babelqueue.InPlaceRetrier] for the default (legacy) layout
+// (broker-bindings.md §1.7, "A failed handler: counted and delayed"): a handler failure or an
+// unknown URN under fail below the max-tries cap is both counted and delayed. The layout has no
+// delayed set, so the reservation is re-armed behind the deadline-member gate: next (attempts + 1)
+// replaces the :processing item and the deadline member is rewritten with the score
+// floor(now) + delay, where delay is the App's retry backoff when there is one and the
+// retry_after lease otherwise. The sweep returns the item to the ready list when that deadline
+// passes, so a transient failure cannot use up its max-tries within milliseconds. With
+// retry_after null or 0 and no backoff there is no delay to wait out (null: nothing would ever
+// return the item): it goes back to the ready list at once, counted, in the same gate. The Laravel layout declines (handled false): its delayed set serves the
+// release delay.
+func (t *Transport) RetryInPlace(ctx context.Context, msg *babelqueue.ReceivedMessage, next string, delay time.Duration) (bool, error) {
+	h, ok := msg.Handle.(legacyHandle)
+	if !ok {
+		return false, nil
+	}
+	if t.cfgErr != nil {
+		return false, t.cfgErr
+	}
+	framed, err := frameValue(next, msg.Headers)
+	if err != nil {
+		return false, err
+	}
+	now := t.nowFn()
+	switch {
+	case delay > 0:
+		return true, t.rearm(ctx, msg.Queue, h, framed, delayScore(now, delay))
+	case !t.retryAfterNull && t.retryAfter > 0:
+		return true, t.rearm(ctx, msg.Queue, h, framed, delayScore(now, t.retryAfter))
+	}
+	return true, t.gatedMove(ctx, msg.Queue, h, t.Keys(msg.Queue).Ready, framed)
+}
+
+// rearm keeps h's reservation with a new body and the deadline score (legacyRearmScript). A
+// consumer whose reservation expired changes nothing and logs the "reservation expired" warning.
+func (t *Transport) rearm(ctx context.Context, queue string, h legacyHandle, framed string, score int64) error {
+	keys := []string{t.processing(queue), t.deadlines(queue)}
+	n, err := legacyRearmScript.Run(ctx, t.client, keys, h.token, h.raw, framed, strconv.FormatInt(score, 10)).Int()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		t.warnFn("babelqueue/redis: reservation expired", "queue", queue)
+	}
+	return nil
 }
 
 // bodyForRelease re-encodes a raw body through the SDK codec with attempts+1. Unknown top-level

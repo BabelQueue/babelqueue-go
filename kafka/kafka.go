@@ -7,8 +7,11 @@
 // Consuming is process-then-commit: FetchMessage reserves a record (no auto-commit), and Ack
 // commits the offset only after the handler returns (at-least-once). Kafka has no native
 // delivery count, so the bq-attempts header is the authoritative retry counter (the body's
-// attempts is the fallback for non-BabelQueue producers); the App owns retry by republishing
-// with attempts+1 and dead-letters to <queue>.dlq.
+// attempts is the fallback for non-BabelQueue producers). Without retry tiers a failing handler is
+// retried in place (broker-bindings §6.5): the offset is not committed and the same record is
+// handed out again with an in-process delivery count ([Transport.RetryInPlace]); at the App's
+// max-attempts cap the record goes to <queue>.dlq (or is dropped with a warning) and the offset is
+// committed. With [WithRetryTiers] the App re-publishes with attempts+1 as before.
 //
 //	tr, _ := kafka.New(kafka.WithBrokers("localhost:9092"), kafka.WithGroupID("orders-workers"))
 //	app := babelqueue.NewApp(tr, babelqueue.WithDefaultQueue("orders"))
@@ -72,7 +75,26 @@ type Transport struct {
 	mu      sync.Mutex
 	readers map[string]Reader
 	closed  bool
+
+	// inPlace is the bounded in-place retry state (broker-bindings §6.5 "No tiers"); guarded by mu.
+	// pending holds, per queue, the record whose handler failed and that Pop must hand out again
+	// before it fetches anything else; deliveries counts the deliveries of an uncommitted record in
+	// this process, keyed by partition and offset.
+	pending    map[string]kafkago.Message
+	deliveries map[recordKey]int
 }
+
+// recordKey identifies one record of a queue in the in-process delivery table.
+type recordKey struct {
+	queue     string
+	partition int
+	offset    int64
+}
+
+// maxTrackedRecords bounds the delivery table. A consumer is single-threaded and acknowledges a
+// record before the next one is handled, so a handful of entries is the norm; the cap only guards
+// against a stream of records that are fetched and never settled.
+const maxTrackedRecords = 1024
 
 // ErrClosed is returned by Pop and Ack once [Transport.Close] has run: a closed transport never
 // opens a new consumer-group reader (it would rejoin the group and never be closed).
@@ -152,7 +174,8 @@ func New(opts ...Option) (*Transport, error) {
 		o(c)
 	}
 
-	t := &Transport{writer: c.writer, newReader: c.newReader, maxWait: c.maxWait, onRejected: c.onRejected, retryTiers: c.retryTiers, readers: make(map[string]Reader)}
+	t := &Transport{writer: c.writer, newReader: c.newReader, maxWait: c.maxWait, onRejected: c.onRejected, retryTiers: c.retryTiers, readers: make(map[string]Reader),
+		pending: make(map[string]kafkago.Message), deliveries: make(map[recordKey]int)}
 	if t.writer != nil && t.newReader != nil {
 		return t, nil
 	}
@@ -325,12 +348,17 @@ func (t *Transport) Pop(ctx context.Context, queue string, timeout time.Duration
 	if err != nil {
 		return nil, err
 	}
-	msg, err := r.FetchMessage(rctx)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return nil, nil
+	// A record whose handler failed below the cap is handed out again before anything is fetched:
+	// the offset was not committed, so reading on would let a later commit move past it.
+	msg, redelivered := t.takePending(queue)
+	if !redelivered {
+		msg, err = r.FetchMessage(rctx)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return nil, nil
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	// §6.7 version gate: runs on the header alone, before anything decodes the body (the
 	// attempts reconcile below does), so a future-version record is never parsed here.
@@ -350,7 +378,63 @@ func (t *Transport) Pop(ctx context.Context, queue string, timeout time.Duration
 		}, nil
 	}
 	body := reconcileAttempts(string(msg.Value), msg.Headers)
-	return &babelqueue.ReceivedMessage{Body: body, Queue: queue, Handle: msg, Headers: outOfBandFromRecord(msg.Headers)}, nil
+	return &babelqueue.ReceivedMessage{
+		Body: body, Queue: queue, Handle: msg, Headers: outOfBandFromRecord(msg.Headers),
+		// The in-process delivery count of this offset, the first delivery included. The App takes
+		// the larger of it and the attempts the record already carries, so the cap counts both.
+		DeliveryCount: t.countDelivery(queue, msg),
+	}, nil
+}
+
+func (t *Transport) key(queue string, km kafkago.Message) recordKey {
+	return recordKey{queue: queue, partition: km.Partition, offset: km.Offset}
+}
+
+// countDelivery records one more delivery of km and returns the count.
+func (t *Transport) countDelivery(queue string, km kafkago.Message) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.deliveries) >= maxTrackedRecords {
+		t.deliveries = make(map[recordKey]int)
+	}
+	k := t.key(queue, km)
+	t.deliveries[k]++
+	return t.deliveries[k]
+}
+
+// takePending removes and returns the record queued for in-place redelivery.
+func (t *Transport) takePending(queue string) (kafkago.Message, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	km, ok := t.pending[queue]
+	delete(t.pending, queue)
+	return km, ok
+}
+
+// RetryInPlace implements [babelqueue.InPlaceRetrier] for a consumer without retry tiers
+// (broker-bindings §6.5 "No tiers - bounded retry in place"): the failed record is not
+// re-published and its offset is not committed; the next Pop returns the same record again, with
+// an in-process delivery count one higher. The App stops at its max-attempts cap with the DLQ
+// record or a logged terminal drop, and only then acknowledges (commits) the record, so the
+// partition advances and nothing was written to the work topic. The count lives in this process;
+// a restart re-reads the uncommitted record and starts it again at one.
+//
+// With retry tiers configured it declines (handled false) and the App keeps its previous retry.
+func (t *Transport) RetryInPlace(_ context.Context, msg *babelqueue.ReceivedMessage, _ string, _ time.Duration) (bool, error) {
+	if len(t.retryTiers) > 0 {
+		return false, nil
+	}
+	km, ok := msg.Handle.(kafkago.Message)
+	if !ok {
+		return false, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false, ErrClosed
+	}
+	t.pending[msg.Queue] = km
+	return true, nil
 }
 
 // Ack commits the reserved record's offset (process-then-commit; at-least-once).
@@ -363,7 +447,23 @@ func (t *Transport) Ack(ctx context.Context, msg *babelqueue.ReceivedMessage) er
 	if err != nil {
 		return err
 	}
-	return r.CommitMessages(ctx, km)
+	if err := r.CommitMessages(ctx, km); err != nil {
+		return err
+	}
+	t.forgetThrough(msg.Queue, km)
+	return nil
+}
+
+// forgetThrough drops the delivery counts of km's partition up to and including km's offset: a
+// commit is cumulative, so nothing at or below it can be redelivered.
+func (t *Transport) forgetThrough(queue string, km kafkago.Message) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k := range t.deliveries {
+		if k.queue == queue && k.partition == km.Partition && k.offset <= km.Offset {
+			delete(t.deliveries, k)
+		}
+	}
 }
 
 // Rewind implements [babelqueue.Rewinder]: it puts the consumer back at the reserved record's
@@ -376,6 +476,18 @@ func (t *Transport) Rewind(_ context.Context, msg *babelqueue.ReceivedMessage) e
 	t.mu.Lock()
 	r, ok := t.readers[msg.Queue]
 	delete(t.readers, msg.Queue)
+	// The reader re-reads the record from the broker, so a record queued for in-place redelivery is
+	// dropped; and the redelivery is not a new handler failure (a failed DLQ write, a version gate),
+	// so it must not add to the count of the offset.
+	delete(t.pending, msg.Queue)
+	if km, isRecord := msg.Handle.(kafkago.Message); isRecord {
+		k := t.key(msg.Queue, km)
+		if t.deliveries[k] > 1 {
+			t.deliveries[k]--
+		} else {
+			delete(t.deliveries, k)
+		}
+	}
 	t.mu.Unlock()
 	if !ok {
 		return nil
