@@ -314,7 +314,8 @@ return #val`)
 	// KEYS: ready, reserved, notify. ARGV: deadline score. Laravel's pop script (§1.1): LPOP the
 	// head; a head cjson cannot decode, or whose attempts is not a number, is written raw to
 	// :reserved and returned as {job, job} (A1, poison); otherwise attempts+1 is re-encoded into
-	// :reserved, one notify token is consumed and {job, reserved} is returned. Nothing after the
+	// :reserved and {job, reserved} is returned. Both branches consume one notify token, so a
+	// poison head leaves no stray wake-up behind (broker-bindings §1.1). Nothing after the
 	// LPOP may raise (Lua has no rollback): cjson.decode accepts 1e400 and NaN, but cjson.encode
 	// refuses to serialise them, so the encode is under pcall too and a body that cannot be
 	// re-encoded takes the poison path with its raw bytes.
@@ -334,6 +335,7 @@ if ok and type(payload) == 'table' and type(payload['attempts']) == 'number' the
   end
 end
 redis.call('zadd', KEYS[2], ARGV[1], job)
+redis.call('lpop', KEYS[3])
 return {job, job}`)
 
 	// KEYS: reserved, delayed. ARGV: reserved member, score, body. A2: leave :reserved and

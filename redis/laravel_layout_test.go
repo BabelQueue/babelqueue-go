@@ -196,3 +196,28 @@ func TestLaravelLayoutZeroTimeoutMigratesAndHonoursContext(t *testing.T) {
 		t.Fatalf("pop on an empty queue should end with the context error, got %v", m)
 	}
 }
+
+// Regression (broker-bindings §1.1): the reserve script's poison branch consumes the popped
+// head's notify token exactly like the decodable branch, so no stray token is left behind.
+func TestLaravelLayoutPoisonReserveConsumesNotifyToken(t *testing.T) {
+	tr, k := laravelTransport(t, "bq-laravel-poison-notify")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := tr.Publish(ctx, "bq-laravel-poison-notify", "not json"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := tr.client.LLen(ctx, k.Notify).Result(); n != 1 {
+		t.Fatalf("precondition: notify length = %d, want 1", n)
+	}
+	msg, err := tr.Pop(ctx, "bq-laravel-poison-notify", time.Second)
+	if err != nil || msg == nil {
+		t.Fatalf("pop: %v %v", msg, err)
+	}
+	if !msg.Poison {
+		t.Fatal("a non-JSON head must reserve as poison")
+	}
+	if n, _ := tr.client.LLen(ctx, k.Notify).Result(); n != 0 {
+		t.Fatalf("notify length after poison reserve = %d, want 0", n)
+	}
+}

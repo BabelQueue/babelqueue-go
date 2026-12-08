@@ -84,6 +84,9 @@ The other transport modules (`amqp`, `sqs`, `azureservicebus`, `pulsar`, `artemi
   `\\ud800` (an escaped backslash), the boundary code units `\ud7ff` / `\ue000` and valid pairs (either hex case) stay valid.
   The body takes the poison route (the ADR-0035 wrapper when dead-lettered). A body with no backslash costs one `memchr`.
   Behaviour change for a body no conformant producer emits; no wire or envelope change (`schema_version` stays 1).
+- **`redis` (Laravel zset layout): the reserve script's poison branch now consumes the popped head's
+  `queues:<q>:notify` token (broker-bindings §1.1).** A body cjson could not decode or re-encode used to leave one
+  stray wake-up token behind; the other SDKs already consumed it. No wire change.
 
 ## [1.22.0, redis 1.6.0] - 2026-12-05
 
