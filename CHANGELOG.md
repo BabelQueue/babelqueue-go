@@ -13,6 +13,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ### Changed
 
+- **`kafka` 1.8.0 and `redis` 1.7.0 require core v1.23.0**, so a module-only upgrade also picks up the lone-surrogate
+  poison check and the DLQ-disabled terminal drop (ADR-0044, ADR-0045).
 - **`App`: a message the runtime gives up on while dead-lettering is off is a logged terminal drop, and the
   `dead_letter` strategy never writes while it is off (ADR-0044, X-29).** Retries exhausted, an unknown URN under
   `StrategyFail` that used up its attempts, an unknown URN under `StrategyDeadLetter`, and a version-gated or poison

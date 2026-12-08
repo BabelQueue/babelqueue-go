@@ -3,7 +3,7 @@ module github.com/babelqueue/babelqueue-go/kafka
 go 1.26
 
 require (
-	github.com/babelqueue/babelqueue-go v1.19.0
+	github.com/babelqueue/babelqueue-go v1.23.0
 	github.com/segmentio/kafka-go v0.4.51
 )
 

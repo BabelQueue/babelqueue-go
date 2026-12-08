@@ -3,7 +3,7 @@ module github.com/babelqueue/babelqueue-go/redis
 go 1.26.0
 
 require (
-	github.com/babelqueue/babelqueue-go v1.17.0
+	github.com/babelqueue/babelqueue-go v1.23.0
 	github.com/redis/go-redis/v9 v9.24.0
 )
 
