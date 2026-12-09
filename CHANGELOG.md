@@ -9,6 +9,17 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Changed
+
+- Vendored conformance suite bumped to 1.14.0 (`redis_layout.pcall_poison` now pins `notify: 0`, the token a poison pop
+  consumes; new block `redis_layout.legacy_retry_delay`, ADR-0044 decision 6). The Redis conformance runner executes the new
+  `retry` op: it runs the real `App` over the real transport below the cap with the clock pinned and asserts the counted,
+  re-armed (or released at once) item with `processing_json`, `ready_json` and the `raw_json` of a `deadlines` entry. The two
+  rows with a positive `release_delay` are reported `skip` citing ADR-0044 (the Go handler-failure path has no explicit
+  failure delay; its delay is the retry backoff). No runtime change: the SDK already behaved as the new rows pin.
+  `BQ_CONFORMANCE_VERSION` is `1.14.0` in `ci.yml` and `release.yml`; until the conformance release `v1.14.0` is published
+  the `fetch.sh --check` step cannot pass.
+
 ## [1.23.0, kafka 1.8.0, redis 1.7.0] - 2026-12-05
 
 ### Changed

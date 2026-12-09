@@ -50,6 +50,7 @@ type scored struct {
 	BodyJSON   json.RawMessage `json:"body_json"`
 	Token      string          `json:"token"`
 	Raw        string          `json:"raw"`
+	RawJSON    json.RawMessage `json:"raw_json"`
 	Score      any             `json:"score"`
 }
 
@@ -82,6 +83,11 @@ type layoutStep struct {
 	MaxAttempts  int    `json:"max_attempts"`
 	DeadLetter   bool   `json:"dead_letter"`
 	OnUnknownURN string `json:"on_unknown_urn"`
+
+	// The `retry` op (1.14.0, ADR-0044 decision 6): a handler failure below the cap. Backoff is the
+	// SDK's fixed retry delay and ReleaseDelay its explicit failure delay, both in seconds.
+	ReleaseDelay float64 `json:"release_delay"`
+	Backoff      float64 `json:"backoff"`
 }
 
 func loadLayoutBlocks(t *testing.T) map[string]layoutBlock {
@@ -342,6 +348,8 @@ func (r *caseRun) step(i int, s layoutStep) {
 		}
 	case "terminal":
 		r.terminal(label, s)
+	case "retry":
+		r.retry(label, s)
 	case "release", "ack", "dead_letter":
 		msg := r.reservation(label, s)
 		var err error
@@ -419,6 +427,10 @@ func (r *caseRun) assert(label string, s layoutStep, outcome, handlerBody string
 			mustUnmarshal(t, raw, &want)
 			got := lrange(t, rc, ctx, r.processingKey())
 			assertList(t, label, "processing", got, want)
+		case "processing_json":
+			r.assertJSONList(label, "processing_json", lrange(t, rc, ctx, r.processingKey()), raw)
+		case "ready_json":
+			r.assertJSONList(label, "ready_json", lrange(t, rc, ctx, r.readyKey()), raw)
 		case "ready_generate":
 			var g struct {
 				Count  int    `json:"count"`
@@ -618,6 +630,9 @@ func (r *caseRun) memberMatches(w scored, member string, deadlines bool) bool {
 		} else if tok != w.Token {
 			return false
 		}
+		if len(w.RawJSON) > 0 {
+			return jsonEqual([]byte(member[33:]), w.RawJSON)
+		}
 		return member[33:] == w.Raw
 	case len(w.MemberJSON) > 0:
 		return jsonEqual([]byte(member), w.MemberJSON)
@@ -751,6 +766,76 @@ func (r *caseRun) terminal(label string, s layoutStep) {
 	// The transport's own warnings (an expired reservation) are warning-level records too.
 	r.logged = append([]string(nil), capture.recs...)
 	r.logged = append(r.logged, r.warns[warnsBefore:]...)
+}
+
+// assertJSONList compares a list with the expected bodies as parsed JSON, in list order (the
+// `_json` expectations: the SDK-encoded body is not pinned byte for byte).
+func (r *caseRun) assertJSONList(label, name string, got []string, raw json.RawMessage) {
+	t := r.t
+	t.Helper()
+	var want []json.RawMessage
+	mustUnmarshal(t, raw, &want)
+	if len(got) != len(want) {
+		t.Errorf("%s: %s has %d members %q, want %d", label, name, len(got), got, len(want))
+		return
+	}
+	for i := range want {
+		if !jsonEqual([]byte(got[i]), want[i]) {
+			t.Errorf("%s: %s[%d] = %q, want JSON %s", label, name, i, got[i], want[i])
+		}
+	}
+}
+
+// retry runs the SDK's real consumer path on a held legacy reservation, BELOW the cap, with the
+// clock pinned to the step's `now` (conformance 1.14.0, block legacy_retry_delay; ADR-0044
+// decision 6): the handler fails (or no handler is registered under the `fail` strategy), the
+// attempt is counted and the reservation is re-armed with floor(now) + delay, or released at once
+// when there is no delay. `backoff` is the App's fixed retry delay. This SDK has no explicit
+// failure/release delay on the handler-failure path (an explicit Release delay is a different
+// call, legacy_release_gate), so a row with a positive `release_delay` is a skip (ADR-0044).
+func (r *caseRun) retry(label string, s layoutStep) {
+	t := r.t
+	t.Helper()
+	if s.ReleaseDelay > 0 {
+		t.Skipf("%s: no explicit failure/release delay option on the Go handler-failure path (the App's delay is its retry backoff): not applicable per ADR-0044", label)
+	}
+	var lit struct{ Token, Raw string }
+	if err := json.Unmarshal(s.Reservation, &lit); err != nil || lit.Raw == "" {
+		t.Fatalf("%s: the retry step needs an explicit {token, raw} reservation", label)
+	}
+	msg := r.tr.legacyMessage(r.queue, lit.Raw, lit.Token)
+	var env struct {
+		Job string `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(msg.Body), &env); err != nil {
+		t.Fatalf("%s: the held body is not JSON: %v", label, err)
+	}
+
+	opts := []babelqueue.AppOption{
+		babelqueue.WithMaxAttempts(s.MaxAttempts),
+		babelqueue.WithRewindPause(0),
+	}
+	if s.Backoff > 0 {
+		opts = append(opts, babelqueue.WithRetryBackoff(secondsToDuration(s.Backoff)))
+	}
+	if s.OnUnknownURN != "" {
+		opts = append(opts, babelqueue.WithUnknownURNStrategy(s.OnUnknownURN))
+	}
+	app := babelqueue.NewApp(&heldDelivery{Transport: r.tr, msg: msg}, opts...)
+	switch s.Trigger {
+	case "handler_fails":
+		app.Handle(env.Job, func(context.Context, babelqueue.Envelope) error { return fmt.Errorf("conformance: handler failure") })
+	case "unknown_urn":
+		// no handler for the body's URN
+	default:
+		t.Fatalf("%s: unknown trigger %q", label, s.Trigger)
+	}
+
+	// The clock is pinned for the step; RetryInPlace reads it to compute floor(now) + delay.
+	r.tr.nowFn = func() float64 { return s.Now }
+	if _, err := app.Drain(r.ctx, r.queue, 1); err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
 }
 
 // assertLogged asserts expect.logged: EXACTLY ONE warning-level record was written during the
