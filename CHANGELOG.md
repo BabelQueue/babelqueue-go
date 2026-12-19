@@ -20,6 +20,13 @@ The envelope wire format is versioned separately by `meta.schema_version`
   `BQ_CONFORMANCE_VERSION` is `1.14.0` in `ci.yml` and `release.yml`; until the conformance release `v1.14.0` is published
   the `fetch.sh --check` step cannot pass.
 
+## [sqs 1.14.0] - 2026-12-19
+
+### Changed
+
+- `sqs`: AWS SDK for Go v2 requirements raised: `aws-sdk-go-v2` v1.47.1 to v1.51.0, `config` v1.33.6 to v1.34.1 and
+  `service/sqs` v1.52.1 to v1.55.1. No source or wire change (`schema_version` stays 1).
+
 ## [1.23.0, kafka 1.8.0, redis 1.7.0] - 2026-12-05
 
 ### Changed
