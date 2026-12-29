@@ -23,8 +23,7 @@ PATCH. No source, public API or wire change; the envelope stays at `schema_versi
   re-armed (or released at once) item with `processing_json`, `ready_json` and the `raw_json` of a `deadlines` entry. The two
   rows with a positive `release_delay` are reported `skip` citing ADR-0044 (the Go handler-failure path has no explicit
   failure delay; its delay is the retry backoff). No runtime change: the SDK already behaved as the new rows pin.
-  `BQ_CONFORMANCE_VERSION` is `1.14.0` in `ci.yml` and `release.yml`; until the conformance release `v1.14.0` is published
-  the `fetch.sh --check` step cannot pass.
+  `BQ_CONFORMANCE_VERSION` is `1.14.0` in `ci.yml` and `release.yml`.
 
 ## [sqs 1.14.0] - 2026-12-19
 
