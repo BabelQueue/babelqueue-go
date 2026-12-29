@@ -14,6 +14,8 @@ on:
       - "asynq/v*"            # github.com/babelqueue/babelqueue-go/asynq
       - "machinery/v*"        # github.com/babelqueue/babelqueue-go/machinery
       - "otel/v*"             # github.com/babelqueue/babelqueue-go/otel
+      - "idempotency-redis/v*"     # github.com/babelqueue/babelqueue-go/idempotency-redis
+      - "idempotency-postgres/v*"  # github.com/babelqueue/babelqueue-go/idempotency-postgres
 
 permissions:
   contents: write
@@ -77,7 +79,7 @@ jobs:
         run: |
           MODULE_DIR="${TAG%%/*}"
           case "$MODULE_DIR" in
-            redis|amqp|sqs|azureservicebus|pulsar|kafka|artemis|asynq|machinery|otel) ;;
+            redis|amqp|sqs|azureservicebus|pulsar|kafka|artemis|asynq|machinery|otel|idempotency-redis|idempotency-postgres) ;;
             *) echo "release: unknown module tag prefix '$MODULE_DIR'" >&2; exit 1 ;;
           esac
           cd "$MODULE_DIR"
@@ -121,6 +123,8 @@ jobs:
             artemis/*)         MODULE="github.com/babelqueue/babelqueue-go/artemis";         VER="${TAG#artemis/}" ;;
             asynq/*)           MODULE="github.com/babelqueue/babelqueue-go/asynq";           VER="${TAG#asynq/}" ;;
             machinery/*)       MODULE="github.com/babelqueue/babelqueue-go/machinery";       VER="${TAG#machinery/}" ;;
+            idempotency-redis/*)    MODULE="github.com/babelqueue/babelqueue-go/idempotency-redis";    VER="${TAG#idempotency-redis/}" ;;
+            idempotency-postgres/*) MODULE="github.com/babelqueue/babelqueue-go/idempotency-postgres"; VER="${TAG#idempotency-postgres/}" ;;
             *)                 MODULE="github.com/babelqueue/babelqueue-go";                 VER="$TAG" ;;
           esac
           GOPROXY=https://proxy.golang.org go list -m "${MODULE}@${VER}" || true
