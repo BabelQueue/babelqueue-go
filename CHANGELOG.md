@@ -9,6 +9,15 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [sqs 1.14.2] - 2027-01-02
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- `sqs`: AWS SDK for Go v2 requirements raised: `aws-sdk-go-v2` v1.51.0 to v1.51.4, `config` v1.34.1 to v1.34.3 and
+  `service/sqs` v1.55.1 to v1.55.5. Indirect requirements follow, including `smithy-go` v1.31.0 to v1.33.1.
+
 ## [pulsar 1.6.1] - 2027-01-01
 
 PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
