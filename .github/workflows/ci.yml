@@ -169,6 +169,9 @@ jobs:
   coverage:
     name: Coverage gate (>=90%)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # Codecov upload through OIDC; no stored token
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -177,6 +180,16 @@ jobs:
           check-latest: true
       - name: Core coverage gate
         run: bash scripts/check-coverage.sh 90
+      # Reporting only: the gate above decides, so a Codecov outage never fails CI. Fork pull
+      # requests get no OIDC token and skip the upload.
+      - name: Upload coverage to Codecov
+        if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          use_oidc: true
+          files: ./coverage.out
+          disable_search: true
+          fail_ci_if_error: false
       # GR-8 timing gate, run without -race and -cover: both instrument the codec more
       # heavily than bare JSON and skew the measurement, so the test skips itself under them.
       - name: GR-8 codec overhead gate
