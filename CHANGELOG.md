@@ -9,6 +9,20 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [pulsar 1.6.1] - 2027-01-01
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Security
+
+- `pulsar`: indirect requirement `golang.org/x/text` raised from v0.37.0 to v0.39.0, which fixes an infinite loop on
+  invalid input (GHSA-jpjm-c3r5-q96r).
+
+### Changed
+
+- `pulsar`: other indirect requirements raised: `go-jose/v4` v4.1.4 to v4.1.6, `klauspost/compress` v1.18.5 to v1.20.2
+  and `golang.org/x/mod` v0.35.0 to v0.37.0.
+
 ## [1.23.1, amqp 1.3.1, asynq 1.1.1, idempotency-postgres 1.1.1, idempotency-redis 1.1.1, kafka 1.8.1, machinery 1.2.1, redis 1.7.1, sqs 1.14.1] - 2026-12-29
 
 PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
