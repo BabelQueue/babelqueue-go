@@ -1,5 +1,7 @@
 # babelqueue-go/sqs
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 Amazon SQS transport for the [BabelQueue Go runtime](https://github.com/babelqueue/babelqueue-go) —
 "Polyglot Queues, Simplified."
 

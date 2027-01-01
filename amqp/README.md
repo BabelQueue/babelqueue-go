@@ -2,6 +2,8 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/babelqueue/babelqueue-go/amqp.svg)](https://pkg.go.dev/github.com/babelqueue/babelqueue-go/amqp)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 A RabbitMQ (AMQP 0-9-1) `babelqueue.Transport` for the [BabelQueue Go runtime](https://github.com/BabelQueue/babelqueue-go).
 Producing publishes to a **durable** queue with **persistent** delivery and the
 contract AMQP properties (`type` = URN, `correlation_id` = trace_id, `message_id`
